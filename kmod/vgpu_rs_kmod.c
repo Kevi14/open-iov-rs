@@ -63,6 +63,10 @@ module_param(rebar_bar1, bool, 0444);
 
 static bool gb10_clk_boost = true;
 module_param(gb10_clk_boost, bool, 0444);
+
+static bool ce_scrub = true;
+module_param(ce_scrub, bool, 0444);
+MODULE_PARM_DESC(ce_scrub, "Use host physical Copy Engine MEMSET for VRAM scrubbing (default 1; 0 forces WC PRAMIN)");
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
@@ -1162,6 +1166,67 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
 		return -ERANGE;
 
+	/* Fast path (#34): GPU physical Copy Engine MEMSET for >= 1 MiB aligned ranges,
+	 * followed by mandatory PRAMIN MMIO readback of every 64 MiB chunk boundary
+	 * plus middle and last dwords before returning to Verus FbHeap scrub confirmation.
+	 *
+	 * Security invariant: if GPU CE work was submitted and either timed out or
+	 * failed readback verification, we MUST confirm GSP-RM preempted & freed the
+	 * host scrubber channel + flushed MMU via vgpu_rs_ce_scrub_quiesce_and_disable()
+	 * BEFORE falling back to WC PRAMIN CPU zeroing. If quiesce fails (in-flight GPU
+	 * CE DMA may still be active), fail closed (-EIO) so Verus FbHeap never marks
+	 * those blocks reusable. */
+	if (ce_scrub && len >= (1ULL << 20)) {
+		int crc = vgpu_rs_ce_scrub_zero(d, phys_fb_off, len);
+
+		if (crc == 0) {
+			u64 off;
+			bool rb_ok = true;
+			u32 sample = 0xdeadbeefu;
+			u64 mid_off = phys_fb_off + ((len >> 1) & ~3ULL);
+
+			/* Verify first dword of every 64 MiB LAUNCH_DMA chunk boundary. */
+			for (off = 0; off < len; off += (64ULL << 20)) {
+				sample = 0xdeadbeefu;
+				if (vgpu_rs_phys_vram_rw(d, phys_fb_off + off, &sample,
+							 sizeof(sample), false) != 0 ||
+				    sample != 0u) {
+					pr_warn("vgpu_rs: CE scrub readback mismatch at +0x%llx (val=0x%08x)\n",
+						phys_fb_off + off, sample);
+					rb_ok = false;
+					break;
+				}
+			}
+			if (rb_ok) {
+				u32 mid_dw = 0xdeadbeefu;
+				if (vgpu_rs_phys_vram_rw(d, mid_off, &mid_dw, sizeof(mid_dw), false) != 0 ||
+				    vgpu_rs_phys_vram_rw(d, phys_fb_off + len - 4ULL, &last_dw,
+							 sizeof(last_dw), false) != 0 ||
+				    mid_dw != 0u || last_dw != 0u) {
+					pr_warn("vgpu_rs: CE scrub readback mismatch [0x%llx..0x%llx) mid=0x%08x last=0x%08x\n",
+						phys_fb_off, phys_fb_off + len, mid_dw, last_dw);
+					rb_ok = false;
+				}
+			}
+			if (rb_ok)
+				return 0;
+			/* Readback mismatch: quiesce/free CE channel before WC PRAMIN fallback. */
+			if (vgpu_rs_ce_scrub_quiesce_and_disable(d) != 0) {
+				pr_err("vgpu_rs: CE scrub quiesce FAILED after readback mismatch — refusing reuse (fail-closed)\n");
+				return -EIO;
+			}
+		} else if (crc == -ETIMEDOUT) {
+			/* Timeout with GPU work potentially in flight: MUST confirm channel
+			 * preempt/free before falling back to WC PRAMIN CPU zeroing! */
+			if (vgpu_rs_ce_scrub_quiesce_and_disable(d) != 0) {
+				pr_err("vgpu_rs: CE scrub quiesce FAILED after timeout — refusing WC PRAMIN fallback (fail-closed)\n");
+				return -EIO;
+			}
+			pr_warn("vgpu_rs: CE scrub quiesced cleanly after timeout — falling back to WC PRAMIN\n");
+		}
+		/* -ENODEV / -EINVAL: scrubber disabled or unaligned (nothing submitted) -> safe fallback. */
+	}
+
 	while (done < len) {
 		unsigned long flags;
 		u64 addr = phys_fb_off + done;
@@ -1402,6 +1467,8 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 	}
 	if (READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_CONFIRMED || !d->gsp_booted)
 		return 0;
+
+	vgpu_rs_ce_scrub_exit(d);
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
@@ -1700,6 +1767,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	d->fb_bytes = fb_bytes;
 	d->usable_base = usable_base;
 	d->usable_size = usable_size;
+
+	if (ce_scrub)
+		(void)vgpu_rs_ce_scrub_init(d);
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
@@ -3277,6 +3347,9 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	 * so live firmware can never DMA into freed host pages (Astra R4/R10 #11). */
 	vgpu_rs_mdev_release_golden(d, !d->boot_leaked && !d->gsp_booted &&
 				       READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_FAILED);
+	if (!d->boot_leaked && !d->gsp_booted &&
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_FAILED)
+		vgpu_rs_ce_scrub_exit(d);
 	free_boot_staging(d);
 	if (d->bar0_hi)
 		iounmap(d->bar0_hi);
@@ -3342,6 +3415,7 @@ static int __init vgpu_rs_init(void)
 	d->pf_stop_state = VGPU_PF_STOP_RUNNING;
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
+	mutex_init(&d->ce_scrub_lock);
 	spin_lock_init(&d->pramin_lock);
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
