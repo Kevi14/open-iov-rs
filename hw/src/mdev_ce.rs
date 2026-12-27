@@ -2495,12 +2495,12 @@ mod tests {
         assert!(ring_checked);
 
         // 13. LAUNCH_DMA bitfield decoding per NVIDIA 570.144 clc7b5.h (Astra PR #4 R3 #1):
-        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR) -> REJECT
+        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR, Vulkan timeline semaphores) -> ACCEPT
+        //       unless the semaphore target lies in the shadow VA hole
         //     - INTERRUPT_TYPE[6:5]=3 (invalid) -> REJECT
         //     - VPRMODE[23:22]=1 -> REJECT
         //     - Valid FLUSH_TYPE[25] | DISABLE_PLC[26] | SEMAPHORE_PAYLOAD_SIZE[27] -> ACCEPT
         for &bad_launch in &[
-            (3u32 << 3) | (1u32 << 7) | (1u32 << 8) | 2u32,  // SEMAPHORE_TYPE = 3
             (3u32 << 5) | (1u32 << 7) | (1u32 << 8) | 2u32,  // INTERRUPT_TYPE = 3
             (1u32 << 22) | (1u32 << 7) | (1u32 << 8) | 2u32, // VPRMODE = VPR_VID2VID
             (1u32 << 24) | (1u32 << 7) | (1u32 << 8) | 2u32, // RESERVED_START_OF_COPY
@@ -2531,6 +2531,32 @@ mod tests {
                 valid_launch,
             ];
             assert!(ce_scan_pb_v1(&mut st_ok, &mut ops, &mut pb_ok).ok);
+        }
+        // Vulkan timeline semaphore release (SEMAPHORE_TYPE=3, LAUNCH_DMA=0x0800_001c):
+        // allowed for normal guest VA, still rejected when targeting SHADOW_VA_HOLE_BASE.
+        {
+            let mut st_sem_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_sem_ok.is_shadowed = true;
+            let mut pb_sem_ok = [
+                inc_hdr(4, 0x0240, 3),
+                0x0000_0001, 0x0000_2000, 1,
+                inc_hdr(4, 0x0300, 1),
+                0x0800_001c,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_sem_ok, &mut ops, &mut pb_sem_ok).ok);
+
+            let mut st_sem_hole = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_sem_hole.is_shadowed = true;
+            let hole_hi = u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE >> 32).unwrap_or(0);
+            let hole_lo = u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE & 0xffff_ffff).unwrap_or(0);
+            let mut pb_sem_hole = [
+                inc_hdr(4, 0x0240, 3),
+                hole_hi, hole_lo, 1,
+                inc_hdr(4, 0x0300, 1),
+                0x0800_001c,
+            ];
+            assert!(!ce_scan_pb_v1(&mut st_sem_hole, &mut ops, &mut pb_sem_hole).ok);
+            assert_eq!(st_sem_hole.fail_reason, CeFailReason::ShadowHoleBlocked);
         }
 
         // 14. Physical relocation updates persistent scanner regs to exact emitted
