@@ -24,6 +24,18 @@ Load with `boot_gsp=1 rebar_bar1=0`, then set these in `/sys/module/vgpu_rs/para
 `modinfo vgpu_rs` describes each one. Several accept `2`, which does the full work and counts what the fast path would
 have missed.
 
+## Windows guest settings used for the measurements
+
+- **Memory Integrity (Core isolation / HVCI) off.** With it on, Windows runs its own hypervisor inside the VM. On an
+  earlier build that made Superposition about 18% slower (2835 against 3444 points) and caused rare 0.4 s freezes.
+  Turning it off removes a Windows security feature: a trade-off, not a general recommendation. The current code has not
+  been tested with it on.
+- **`TdrLevel=0`** (GPU timeout recovery off), left over from debugging. Windows does not reset the driver after a hang.
+- **`EnablePreemption=0`** (under `GraphicsDrivers\Scheduler`). About 27% faster on an earlier build (66.8 and 66.5 against
+  83.9 and 85.4 fps). One heavy program can then hold up the desktop. Not measured again on the current code.
+- `HwSchMode=1` (hardware-accelerated GPU scheduling off) and `EnableGpuFirmware=1`.
+- Host: 8 vCPUs pinned to 4 cores, another busy VM kept off those cores, CPU governor `performance`.
+
 ## Compressed video memory (`guest_compr`)
 
 The guest used to be told that memory compression is not supported, and compressible page kinds were replaced. The
