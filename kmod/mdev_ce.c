@@ -894,19 +894,15 @@ static uint32_t mdev_ce_wait_acq_cb(void *vctx, uint64_t sva, uint32_t want)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
 	u32 cur_sv = 0;
-	int aw;
 
 	if (!sva)
 		return 0u;
+	/* Non-blocking single check: chan_lock is held during pushbuffer scan.
+	 * The GPU waits for the ACQUIRE itself; batches with unapplied PT writes
+	 * or missed VAs poll unlocked in the doorbell retry loop. */
 	if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
 	    (s32)(cur_sv - want) >= 0)
 		return 1u;
-	for (aw = 0; aw < 20; aw++) {
-		usleep_range(40, 80);
-		if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
-		    (s32)(cur_sv - want) >= 0)
-			return 1u;
-	}
 	return 0u;
 }
 

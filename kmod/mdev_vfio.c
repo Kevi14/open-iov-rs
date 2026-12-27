@@ -480,6 +480,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	m->run_rb = RB_ROOT;
 	m->run_count = 0;
 	m->var_run_count = 0;
+	memset(m->run_fail, 0, sizeof(m->run_fail));
 	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
 		list_del(&ce->lnode);
 		if (ce->cpu)
@@ -875,6 +876,7 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 	 * unrelated channel buffers), when overlapping an existing run_rb span, or
 	 * when overlapping an active VFIO unmap invalidation window (Astra R8 #10). */
 	if (!mdev_is_zero_fb(m) &&
+	    m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] != (base2m | 1ULL) &&
 	    !mdev_run_rb_overlaps_locked(m, base2m, base2m + (2ULL << 20)) &&
 	    !(m->unmap_inval_active &&
 	      mdev_interval_overlaps(base2m, base2m + (2ULL << 20),
@@ -931,6 +933,9 @@ int mdev_pin_gpa_ex(struct vgpu_rs_mdev *m, u64 gpa, u64 *out_dma,
 									atomic64_inc(&m->prof_large_sys_ok);
 									return 0;
 								}
+								/* Without IOMMU translation scattered 4 KiB pages do not coalesce;
+								 * remember this 2 MiB block so subsequent 4 KiB pins skip the probe. */
+								m->run_fail[(base2m >> 21) & (ARRAY_SIZE(m->run_fail) - 1u)] = base2m | 1ULL;
 								dma_unmap_sgtable(&d->pdev->dev, &re->sgt,
 										  DMA_BIDIRECTIONAL, 0);
 							}
@@ -2261,6 +2266,7 @@ static void mdev_finalize_quarantined_close(struct vgpu_rs_mdev *m)
 	m->run_rb = RB_ROOT;
 	m->run_count = 0;
 	m->var_run_count = 0;
+	memset(m->run_fail, 0, sizeof(m->run_fail));
 
 	list_for_each_entry_safe(ce, ce_tmp, &m->contig_list, lnode) {
 		list_del(&ce->lnode);
@@ -2899,6 +2905,27 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					rel_lo = pt_pg;
 				if (pt_end > rel_hi)
 					rel_hi = pt_end;
+			}
+		}
+	}
+	/* Invalidate negative 2 MiB coalescing cache for any unmapped 2 MiB blocks
+	 * so future hugepage remappings in [iova, end) can still coalesce. */
+	{
+		u64 b_lo = iova & ~((2ULL << 20) - 1ULL);
+		u64 b_hi = (end - 1ULL) & ~((2ULL << 20) - 1ULL);
+		u64 nblk = ((b_hi - b_lo) >> 21) + 1ULL;
+
+		if (nblk >= ARRAY_SIZE(m->run_fail)) {
+			memset(m->run_fail, 0, sizeof(m->run_fail));
+		} else {
+			u64 bi;
+
+			for (bi = 0; bi < nblk; bi++) {
+				u64 b = b_lo + (bi << 21);
+				u32 idx = (u32)((b >> 21) & (ARRAY_SIZE(m->run_fail) - 1u));
+
+				if (m->run_fail[idx] == (b | 1ULL))
+					m->run_fail[idx] = 0ULL;
 			}
 		}
 	}

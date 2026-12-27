@@ -255,6 +255,9 @@ struct vgpu_rs_mdev {
 	struct list_head var_run_list;
 	struct rb_root run_rb;
 	u32 run_count;
+	/* Direct-mapped negative cache of 2 MiB blocks that did not coalesce into a
+	 * single contiguous DMA run (`base2m | 1`), protected by pin_lock. */
+	u64 run_fail[1024];
 	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
