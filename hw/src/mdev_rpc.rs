@@ -2253,6 +2253,7 @@ fn handle_rm_control<O: RpcMedOps>(
         cmd,
         0xa06f_0104
             | 0xa06f_0103
+            | 0xa06c_0101
             | 0xa06c_0107
             | 0x2080_1207
             | 0x2080_1208
@@ -2440,7 +2441,7 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
-    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0107) && ctrl_ok {
+    if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0101 | 0xa06c_0107) && ctrl_ok {
         ops.ctrl_query_unbound_tokens();
     }
     if cmd == 0xc36f_0108 || cmd == 0xc36f_0301 {
@@ -4372,5 +4373,78 @@ mod tests {
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 10, &spd_req, &mut tx, &mut rsp);
         assert_eq!(ops.replied_res, NV_ERR_GENERIC, "SET_PAGE_DIRECTORY without ALL_CHANNELS must be rejected");
         assert_eq!(ops.tx_len, 0);
+    }
+
+    #[test]
+    fn tsg_gpfifo_schedule_syncs_vas_and_queries_tokens() {
+        struct TsgOps {
+            sync_calls: usize,
+            tok_queries: usize,
+            last_res: u32,
+        }
+        impl RpcMedOps for TsgOps {
+            fn post_reply(&mut self, _: u32, res: u32, _: u32, _: &[u8]) { self.last_res = res; }
+            fn host_raw_rpc(&mut self, _: u32, tx: &[u8], rsp: &mut [u8]) -> Option<(u32, usize)> {
+                let n = tx.len().min(rsp.len());
+                if let (Some(d), Some(s)) = (rsp.get_mut(..n), tx.get(..n)) {
+                    copy_bytes(d, s);
+                }
+                if n >= 16 {
+                    let _ = wr_u32(rsp, 12, 0);
+                }
+                Some((0, n))
+            }
+            fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+            fn remap_handle_in(&mut self, h: u32) -> Option<u32> { Some(h) }
+            fn is_internal_handle(&mut self, _: u32) -> bool { false }
+            fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(g) }
+            fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(g) }
+            fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
+            fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+            fn on_unload_guest(&mut self) -> bool { true }
+            fn alloc_root_has_slot(&mut self) -> bool { true }
+            fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+            fn alloc_chan_has_slot(&mut self) -> bool { true }
+            fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) {}
+            fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+            fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::Claimed }
+            fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+            fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+            fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+            fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+            fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+            fn ctrl_sync_vas(&mut self, mark_dirty: bool) {
+                if mark_dirty {
+                    self.sync_calls = self.sync_calls.saturating_add(1);
+                }
+            }
+            fn ctrl_query_unbound_tokens(&mut self) {
+                self.tok_queries = self.tok_queries.saturating_add(1);
+            }
+            fn ctrl_bind_work_token(&mut self, _: u32, _: u32, t: u32) -> Option<u32> { Some(t) }
+            fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+            fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+            fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+            fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+            fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+        }
+
+        let cfg = test_cfg();
+        let mut ops = TsgOps { sync_calls: 0, tok_queries: 0, last_res: 99 };
+        let mut insts = [0u64; RPC_MAX_CHAN_INSTS];
+        let mut tx = [0u8; 64];
+        let mut rsp = [0u8; 64];
+        let mut req = [0u8; 27];
+        let _ = wr_u32(&mut req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut req, 4, 0xff0e_0000);
+        let _ = wr_u32(&mut req, 8, 0xa06c_0101); // NVA06C_CTRL_CMD_GPFIFO_SCHEDULE
+        let _ = wr_u32(&mut req, 16, 3);
+        req[24] = 1; // bEnable = 1
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 1, &req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(ops.sync_calls, 1, "0xa06c0101 must sync VAS before forwarding");
+        assert_eq!(ops.tok_queries, 1, "0xa06c0101 must query unbound channel tokens after OK");
     }
 }

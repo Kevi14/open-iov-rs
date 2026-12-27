@@ -1662,6 +1662,28 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		    mdev_fbheap_in_slice(d, &m->slice,
 					 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
 					 VGPU_RAMIN_PDB_SIZE)) {
+			if (!need_install) {
+				u32 cur_pdb[2] = { 0, 0 };
+				u32 cur_sc0[2] = { VGPU_RAMIN_SC_PDB_INVALID, 0 };
+
+				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+							 cur_pdb, sizeof(cur_pdb), false) == 0 &&
+				    (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
+					pr_warn_ratelimited("vgpu_rs[vm%u]: VRAM inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
+							    m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
+					need_install = true;
+				}
+				if (!need_install &&
+				    mdev_fbheap_in_slice(d, &m->slice,
+							 m->slice.base + ch->inst_base + VGPU_RAMIN_SC_PDB_OFF,
+							 VGPU_RAMIN_SC_PDB_SIZE) &&
+				    vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + VGPU_RAMIN_SC_PDB_OFF,
+							 cur_sc0, sizeof(cur_sc0), false) == 0 &&
+				    (cur_sc0[0] & 3u) != VGPU_RAMIN_SC_PDB_INVALID &&
+				    (cur_sc0[0] != new_pdb[0] || cur_sc0[1] != new_pdb[1])) {
+					need_install = true;
+				}
+			}
 			if (need_install) {
 				int rrc = mdev_ramin_vram_update_pdbs(m, ch->inst_base,
 								      new_pdb, false);
@@ -1866,8 +1888,25 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 					}
 				}
 				if (seen_idx >= 0) {
-					if (!ch->shadow)
-						continue;
+					if (!ch->shadow) {
+						bool vram_ok = true;
+
+						if (!ch->inst_is_sys && ch->inst_base &&
+						    ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]) {
+							u32 want0 = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
+								    (lo & 0xff8u) | 0x6u;
+							u32 want1 = (u32)(ch->mirror_pd3_dma >> 32);
+							u32 cur[2] = { 0, 0 };
+
+							if (vgpu_rs_phys_vram_rw(m->parent,
+										 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+										 cur, sizeof(cur), false) == 0 &&
+							    (cur[0] != want0 || cur[1] != want1))
+								vram_ok = false;
+						}
+						if (vram_ok)
+							continue;
+					}
 					/* Sibling shadowed CE channels sharing the same VAS only need
 					 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
 					 * pass; verify pt_mirror_gen, root DMA, and hw_inst+0x200 before skipping. */

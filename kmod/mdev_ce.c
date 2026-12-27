@@ -335,6 +335,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 
 	ch->ce_dirty_overlay_seq = 0ULL;
 	ch->ce_dirty_unapplied_pt = false;
+	ch->ce_dirty_unsat_acq = false;
 	ch->ce_dirty_state = 0u;
 	ch->ce_sem_valid = false;
 	ch->ce_dirty_bar = false;
@@ -357,21 +358,23 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			continue;
 
 		if (ch->shadow) {
-			u32 tries;
+			u32 tries, max_tries = ch->ce_dirty_unsat_acq ? 1u : 2500u;
 			u64 cseq = 0;
-			for (tries = 0; tries < 2500u; tries++) {
+			for (tries = 0; tries < max_tries; tries++) {
 				cseq = vgpu_ce_shadow_read_completed_seq(ch->shadow);
 				if (cseq >= ch->ce_dirty_seq) {
 					(void)mdev_reap_shadow_chan_locked(m, ch);
 					done = true;
 					break;
 				}
+				if (tries + 1u >= max_tries)
+					break;
 				if (tries < 250u)
 					udelay(2);
 				else
 					usleep_range(50, 100);
 			}
-			if (!done && wait_to_log < 4u) {
+			if (!done && !ch->ce_dirty_unsat_acq && wait_to_log < 4u) {
 				pr_info("vgpu_rs[vm%u]: ce_pt shadow wait timeout ho=0x%x cseq=%llu want=%llu\n",
 					m->vm_id, ch->ho, cseq, ch->ce_dirty_seq);
 				wait_to_log++;
@@ -1853,6 +1856,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 			*io_overlay_seq = 0ULL;
 		ch->ce_dirty_unapplied_pt = (sum->batch_unapplied_pt != 0u ||
 					     (sum->batch_touched_pt != 0u && !sum->batch_pre_copied));
+		ch->ce_dirty_unsat_acq = (sum->batch_unsat_acq != 0u);
 		ch->ce_dirty_state = 1u;
 		if (sum->batch_touched_pt)
 			atomic_set(&m->pt_vram_dirty, 1);
@@ -2470,7 +2474,15 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		tk.vm_quarantined = 0u;
 		wait_ci = ci;
 		wait_incarnation = ch->submit.incarnation;
-		wait_trusted = wait_trusted || (sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u);
+		/* If a WDDM paging CE batch contains an unsatisfied cross-channel
+		 * SEMAPHORE_ACQUIRE, publish asynchronously rather than stalling the
+		 * guest vCPU inside the doorbell handler — the semaphore producer
+		 * (e.g. a peer GR0 channel) may not have been rung yet (#55). All
+		 * pre-copied PT updates are already mirrored before publication and
+		 * the shadow lease remains retained until trusted HW completion. */
+		wait_trusted = wait_trusted ||
+			       (sum.batch_unsat_acq == 0u &&
+				(sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
 		wait_unapplied_pt = (sum.batch_unapplied_pt != 0u ||
 				     (sum.batch_touched_pt != 0u && !sum.batch_pre_copied));
 
