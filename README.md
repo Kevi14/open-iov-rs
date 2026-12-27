@@ -28,6 +28,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 - **Not supported yet (fail-closed):** Pre-Turing (Pascal/Volta), RTX 5060 / 5050 (`GB206`/`GB207`, post-`570.144`), and datacenter compute (`A100`/`H100`/`B200`)
 
 **How to try it & report back:**
+0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
 1. Grab the prebuilt DKMS bundle from **[Release `v0.7.0-alpha.3`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.3)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` Linux or `572.83` Windows), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
