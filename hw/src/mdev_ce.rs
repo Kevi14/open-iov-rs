@@ -690,8 +690,7 @@ fn handle_run_virt_launch<O: CeScanOps>(
                 }
             }
             CeWalkResult::Absent => {
-                record_2m_miss_slots(st, dst_va, dst_span, false);
-                st.batch_dirty_full = true;
+                record_2m_miss_slots(st, dst_va, dst_span, true);
                 st.batch_pre_copied = true;
             }
             CeWalkResult::Error => {
@@ -2712,6 +2711,46 @@ mod tests {
                 assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops17, &mut pb_bad).ok, "must reject 0x{bad_sd:08x}");
                 assert_eq!(st_bad.fail_reason, CeFailReason::InvalidHeader);
             }
+        }
+
+        // 18. Regression for #55: large (>64 KiB) unmapped DST_VIRT records missed 2 MiB
+        //     VA slots WITHOUT forcing batch_dirty_full unless miss_vas overflows (>64 slots).
+        {
+            let mut st_miss = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_miss.is_shadowed = true;
+            // 2 MiB virtual copy to unmapped VA 0x0000_0002_0000_0000 (1 x 2 MiB slot)
+            let mut pb_miss = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000, // SRC VA
+                0x0000_0002, 0x0000_0000, // DST VA (unmapped in MockCeOps)
+                0x0020_0000, 0x0020_0000, 0x0020_0000, 1,
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 7) | (1u32 << 8) | 2u32, // SRC=VIRT, DST=VIRT, NON_PIPELINED
+            ];
+            let r_miss = ce_scan_pb_v1(&mut st_miss, &mut ops, &mut pb_miss);
+            assert!(r_miss.ok);
+            assert!(st_miss.batch_pre_copied);
+            assert_eq!(st_miss.miss_va_cnt, 1);
+            assert_eq!(st_miss.miss_vas[0], 0x0000_0002_0000_0000);
+            assert!(
+                !st_miss.batch_dirty_full,
+                "bounded unmapped DST_VIRT must track miss_vas instead of forcing full PT resync"
+            );
+
+            // Overflowing > 64 x 2 MiB (>128 MiB) unmapped DST_VIRT MUST still fall back to batch_dirty_full.
+            let mut st_ovf = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_ovf.is_shadowed = true;
+            let mut pb_ovf = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000,
+                0x0000_0002, 0x0000_0000,
+                0x0020_0000, 0x0020_0000, 0x0020_0000, 65, // 65 x 2 MiB = 130 MiB (> CE_BATCH_MAX_MISS_VAS)
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 9) | (1u32 << 7) | (1u32 << 8) | 2u32, // MULTI_LINE | SRC=VIRT | DST=VIRT | NON_PIPELINED
+            ];
+            let r_ovf = ce_scan_pb_v1(&mut st_ovf, &mut ops, &mut pb_ovf);
+            assert!(r_ovf.ok);
+            assert!(st_ovf.batch_dirty_full, "overflowing miss_vas must fall back to full PT resync");
         }
     }
 }

@@ -2494,8 +2494,13 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			sc->staged_valid = true;
 			/* Copy bounded dirty-page summary into ticket-owned storage BEFORE
 			 * unlocking chan_lock so another channel's scan can NEVER clobber
-			 * our dirty set; fall back conservatively to full resync on overflow. */
-			if (sum.batch_dirty_full || sum.miss_va_cnt > 0u ||
+			 * our dirty set; mark missed VA paths dirty directly instead of
+			 * forcing a full PT resync, falling back to full resync on overflow (#55). */
+			if (!sum.batch_dirty_full && sum.miss_va_cnt > 0u) {
+				for (di = 0; di < sum.miss_va_cnt; di++)
+					mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
+			}
+			if (sum.batch_dirty_full ||
 			    sum.dirty_cnt > ARRAY_SIZE(sc->staged_dirty_pages)) {
 				sc->staged_dirty_full = true;
 				sc->staged_dirty_cnt = 0u;
