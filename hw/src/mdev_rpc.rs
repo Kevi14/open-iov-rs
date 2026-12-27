@@ -1476,9 +1476,11 @@ fn handle_rm_control<O: RpcMedOps>(
         return;
     };
 
-    // Local displayless / UVM global buffer / NVLink short-circuits.
+    // Local displayless / UVM global buffer / NVLink / board-wide setting short-circuits.
     match classify_ctrl_local(cmd) {
-        CtrlLocalAction::DisplaylessNotSupported | CtrlLocalAction::EmulateNvlinkNotSupported => {
+        CtrlLocalAction::DisplaylessNotSupported
+        | CtrlLocalAction::EmulateNvlinkNotSupported
+        | CtrlLocalAction::BoardSettingNotSupported => {
             if tx_slice.len() >= 16 {
                 let _ = wr_u32(tx_slice, 12, NV_ERR_NOT_SUPPORTED);
             }
