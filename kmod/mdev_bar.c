@@ -19,11 +19,10 @@ void mdev_init_pci_cfg(struct vgpu_rs_mdev *m)
 	u16 sdev = d && d->chip_detected ? d->chip.guest_pci_subsys_device : 0x4044u;
 	u8 rev = d && d->chip_detected ? d->chip.guest_pci_rev : 0xa1u;
 
-	/* For sibling GA10x/GB20x SKUs beyond the three pinned baseline profiles,
-	 * reflect the host board's real PCI subsystem IDs and revision so AIB/laptop
-	 * guest drivers match their real INF/VBIOS cleanly. */
+	/* Reflect the host board's real PCI subsystem IDs and revision so AIB/laptop
+	 * guest drivers match their real INF/VBIOS cleanly (pinned only on GB202/GB20B). */
 	if (d && d->chip_detected && d->pdev &&
-	    dev != 0x2204u && dev != 0x2b85u && dev != 0x2e12u) {
+	    dev != 0x2b85u && dev != 0x2e12u) {
 		if (d->pdev->subsystem_vendor)
 			sven = d->pdev->subsystem_vendor;
 		if (d->pdev->subsystem_device)
@@ -306,7 +305,7 @@ static bool phys_bar0_ro_safe(bool is_v3, u32 off)
 		return true;
 	if (off == 0x001040d8u) /* NV_CE_GRCE_MASK constant hardware strap (GB202 C--4R) */
 		return true;
-	if (off != 0x00110094u)
+	if (off != 0x00110094u && off != 0x00111700u)
 		pr_info_ratelimited("vgpu_rs: BAR0 read blocked by allowlist off=0x%08x\n", off);
 	return false;
 }

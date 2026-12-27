@@ -380,6 +380,35 @@ fn host_boot_refuses_dirty_board_and_pri_sentinel() {
     let mut fsm2 = HostBootFsm::new();
     fsm2.check_clean_board(&mmio2).unwrap();
     assert_eq!(fsm2.step_fwsec_frts(&mut mmio2, &mut clock, 1), Err(HwError::PriError));
+
+    // GA102 rejects PRI-locked GSP_RISCV_CPUCTL (0xbadf5620) strictly.
+    let mut mmio_ga_lock = SimGa102Mmio::new(0x5_ffe0_0000);
+    mmio_ga_lock.regs.insert(REG_GSP_RISCV_CPUCTL, 0xbadf_5620);
+    let mut fsm_ga_lock = HostBootFsm::new();
+    assert_eq!(fsm_ga_lock.check_clean_board(&mmio_ga_lock), Err(HwError::PriError));
+
+    // Ada (AD107, PMC_BOOT_0 = 0x1970_00a1) accepts PLM read-locked 0xbadf5620 ONLY when
+    // WPR2_ADDR_HI == 0, while still refusing dirty WPR2 or active RISC-V (#53).
+    let mut mmio_ada = SimGa102Mmio::new(0x1_ffe0_0000);
+    mmio_ada.regs.insert(REG_PMC_BOOT_0, 0x1970_00a1);
+    mmio_ada.regs.insert(REG_GSP_RISCV_CPUCTL, 0xbadf_5620);
+    let mut fsm_ada = HostBootFsm::for_profile(vgpu_core::arch::SupportedProfile::Ad102Rtx4090);
+    assert_eq!(fsm_ada.check_clean_board(&mmio_ada), Ok(0x1970_00a1));
+
+    let mut mmio_ada_dirty = SimGa102Mmio::new(0x1_ffe0_0000);
+    mmio_ada_dirty.regs.insert(REG_PMC_BOOT_0, 0x1970_00a1);
+    mmio_ada_dirty.regs.insert(REG_WPR2_ADDR_HI, 0x1000);
+    mmio_ada_dirty.regs.insert(REG_GSP_RISCV_CPUCTL, 0xbadf_5620);
+    let mut fsm_ada_dirty =
+        HostBootFsm::for_profile(vgpu_core::arch::SupportedProfile::Ad102Rtx4090);
+    assert_eq!(fsm_ada_dirty.check_clean_board(&mmio_ada_dirty), Err(HwError::DirtyBoard));
+
+    let mut mmio_ada_act = SimGa102Mmio::new(0x1_ffe0_0000);
+    mmio_ada_act.regs.insert(REG_PMC_BOOT_0, 0x1970_00a1);
+    mmio_ada_act.regs.insert(REG_GSP_RISCV_CPUCTL, RISCV_CPUCTL_ACTIVE_STAT);
+    let mut fsm_ada_act =
+        HostBootFsm::for_profile(vgpu_core::arch::SupportedProfile::Ad102Rtx4090);
+    assert_eq!(fsm_ada_act.check_clean_board(&mmio_ada_act), Err(HwError::DirtyBoard));
 }
 
 #[test]
