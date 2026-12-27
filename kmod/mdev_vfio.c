@@ -4280,6 +4280,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	struct vgpu_rs_dev *d = g_mdev_parent_dev;
 	struct vgpu_mdev_type_desc *td = find_type_desc(mdev->type);
 	struct vgpu_rs_mdev *m;
+	bool clear_tags = false;
 	int rc;
 
 	if (!d || !d->gsp_booted || (!dev_is_zero_fb(d) && !d->fbheap) ||
@@ -4443,6 +4444,14 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 		memset(&m->slice, 0, sizeof(m->slice));
 		m->slice_valid = false;
 	} else {
+		/* Without a free window the tags cannot be reset: refuse before taking memory. */
+		clear_tags = vgpu_rs_guest_compr_active() && !dev_is_v3(d);
+		rc = clear_tags ? mdev_comptag_window_check(m) : 0;
+		if (rc) {
+			pr_err("vgpu_rs[vm%u]: guest_compr=1 needs a free BAR1 slot to reset compression tags (rc=%d)\n",
+			       m->vm_id, rc);
+			goto err_put;
+		}
 		/* Allocate disjoint real VRAM slice via Verus-verified FbHeap! */
 		mutex_lock(&d->heap_lock);
 		rc = vgpu_fbheap_alloc_slice(d->fbheap, m->vm_id, m->generation,
@@ -4454,6 +4463,15 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 			goto err_put;
 		}
 		m->slice_valid = true;
+		rc = clear_tags ? mdev_clear_comptags(m) : 0;
+		if (rc) {
+			pr_err("vgpu_rs[vm%u]: compression tags not reset (rc=%d), VM refused\n",
+			       m->vm_id, rc);
+			if (rc == -EUCLEAN)	/* still mapped: keep the slot out of use */
+				m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
+			rc = -EIO;
+			goto err_slice;
+		}
 	}
 	(void)mdev_release_init_vm(m);
 

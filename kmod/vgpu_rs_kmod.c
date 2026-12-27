@@ -1497,11 +1497,29 @@ static bool guest_compr;
 static bool guest_compr_hw_ok;
 static int guest_compr_set(const char *val, const struct kernel_param *kp)
 {
-	int rc = param_set_bool(val, kp);
+	struct vgpu_rs_dev *d = mdev_diag_parent_dev();
+	bool on;
+	int rc = kstrtobool(val, &on);
 
-	if (rc == 0)
-		vgpu_guest_compression_set(guest_compr && READ_ONCE(guest_compr_hw_ok));
+	if (rc)
+		return rc;
+	/* The tags of a VM's memory are reset when the VM is created, and only if this is on. */
+	if (d)
+		mutex_lock(&d->mdev_lock);
+	if (d && on != guest_compr && d->vm_id_bitmap) {
+		rc = -EBUSY;
+	} else {
+		guest_compr = on;
+		vgpu_guest_compression_set(on && READ_ONCE(guest_compr_hw_ok));
+	}
+	if (d)
+		mutex_unlock(&d->mdev_lock);
 	return rc;
+}
+
+bool vgpu_rs_guest_compr_active(void)
+{
+	return READ_ONCE(guest_compr) && READ_ONCE(guest_compr_hw_ok);
 }
 
 /* NV2080_CTRL_CMD_INTERNAL_MEMSYS_GET_STATIC_CONFIG: byte 2 = bUseRawModeComptaglineAllocation,
@@ -1548,7 +1566,7 @@ module_param(guest_compr_hw_ok, bool, 0444);
 MODULE_PARM_DESC(guest_compr_hw_ok, "the card manages compression tags itself, so guest_compr can take effect");
 static const struct kernel_param_ops guest_compr_ops = { .set = guest_compr_set, .get = param_get_bool };
 module_param_cb(guest_compr, &guest_compr_ops, &guest_compr, 0644);
-MODULE_PARM_DESC(guest_compr, "pass the guest's video memory compression through (default off; set while no VM runs)");
+MODULE_PARM_DESC(guest_compr, "pass the guest's video memory compression through (default off; can only change while no VM exists)");
 static int guest_compr_kept_get(char *buf, const struct kernel_param *kp)
 {
 	return scnprintf(buf, PAGE_SIZE, "4k=%llu 64k=%llu 2m=%llu\n", vgpu_guest_compression_kept(0),

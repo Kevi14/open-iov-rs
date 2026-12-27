@@ -35,11 +35,13 @@ With `guest_compr=1` the kind the guest asked for is kept. This is limited on pu
   keys the tags by physical address, can the switch take effect (`guest_compr_hw_ok`).
 - The tag field is always written as `1`, the value NVIDIA's open driver uses in this mode. The guest's value is ignored.
 - The address, aperture and permission bits still come from the verified translation. A Kani harness checks this.
-- GA102/AD10x page tables only. Set it while no VM is running: the guest driver reads the capability once.
+- GA102/AD10x page tables only. It can only change while no VM exists.
 
 `guest_compr_kept` counts the page-table entries that kept a compressible kind.
 
-**Known issue, not fixed yet: do not use `guest_compr=1` with VMs that do not trust each other.** The wipe between two VMs
-writes zeros to the memory but does not reset the compression tags. When a VM received an area another VM had used, 2 of
-704 fresh 2 MiB blocks showed small patches of `0xffffffff` instead of zeros when read through a compressed mapping (seen
-in two of two such swaps, never with `guest_compr=0`). Data written afterwards was always correct.
+**Old tags are reset before a VM gets its memory.** The normal wipe writes zeros through PRAMIN, which does not touch the
+compression tags. Without a second step, a VM that got an area another VM had used saw small patches of `0xffffffff` in
+2 of 704 fresh 2 MiB blocks. With `guest_compr=1` the module therefore zeroes the whole area once more when the VM is
+created, through a compressible mapping (kind `0x09`) in that VM's own, still unused BAR1 slot. That makes the card
+rewrite the tags. If this fails, or no BAR1 slot is free, the VM is refused. On a card with a 256 MiB BAR1 there are
+three slots, so at most three VMs can run with `guest_compr=1`, and only two if `pt_bar1_read` or `pb_fast` is also on.

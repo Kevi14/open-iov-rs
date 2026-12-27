@@ -1088,6 +1088,8 @@ int mdev_bar_gmmu_walk(struct vgpu_rs_mdev *m, bool is_bar2, u64 va,
 u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m);
 void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
+int mdev_comptag_window_check(struct vgpu_rs_mdev *m);
+int mdev_clear_comptags(struct vgpu_rs_mdev *m);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
 int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);

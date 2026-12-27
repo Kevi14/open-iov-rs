@@ -2583,6 +2583,107 @@ broken:
 	return false;
 }
 
+/* The VM's own BAR1 slot, if nothing is mapped in it. */
+static int mdev_comptag_window(struct vgpu_rs_mdev *m, struct vgpu_bar1_slot *s)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u64 ent[32];
+	u64 off;
+	u32 i;
+
+	if (!mdev_bar1_slot_info(d, m->bar1_slot, s) || !s->pd0_slots ||
+	    s->pd0_bytes != (u64)s->pd0_slots * 16ULL)
+		return -ENOSPC;
+	for (off = 0; off < s->pd0_bytes; off += sizeof(ent)) {
+		if (vgpu_rs_phys_vram_rw(d, s->pd0_pa + off, ent, sizeof(ent), false))
+			return -EIO;
+		for (i = 0; i < ARRAY_SIZE(ent); i++)
+			if (ent[i])
+				return -EBUSY;
+	}
+	return 0;
+}
+
+int mdev_comptag_window_check(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_bar1_slot s;
+
+	return mdev_comptag_window(m, &s);
+}
+
+/* Zero the VM's slice through a compressible mapping, before the VM can reach it.
+ * vgpu_rs_phys_vram_zero() writes through PRAMIN, which clears the data but leaves the
+ * card's compression tags as the last user left them; a compressible read then decodes
+ * the zeros with old tags and returns something else. Kind 0x09 (compressible, no
+ * post-L2 compression) makes the write update the tags and keeps the zeros readable
+ * through every other kind. Runs in the VM's own BAR1 slot, which is still unused.
+ * -EUCLEAN: the window could not be unmapped, the slot must not be reused. */
+int mdev_clear_comptags(struct vgpu_rs_mdev *m)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	struct vgpu_bar1_slot s;
+	void __iomem *map;
+	ktime_t t0 = ktime_get();
+	u64 *pd0, done = 0;
+	int rc;
+
+	if ((m->slice.base | m->slice.size) & 0x1fffffULL)
+		return -EINVAL;
+	rc = mdev_comptag_window(m, &s);
+	if (rc)
+		return rc;
+	pd0 = kzalloc((size_t)s.pd0_bytes, GFP_KERNEL);
+	if (!pd0)
+		return -ENOMEM;
+	map = ioremap_wc(d->bar1_phys_base + s.hw_bar1_off, (size_t)s.pd0_slots << 21);
+	if (!map) {
+		kfree(pd0);
+		return -ENOMEM;
+	}
+	while (done < m->slice.size && !rc) {
+		u32 n = (u32)min_t(u64, s.pd0_slots, (m->slice.size - done) >> 21), i;
+		size_t off, len = (size_t)n << 21;
+
+		memset(pd0, 0, (size_t)s.pd0_bytes);
+		for (i = 0; i < n; i++)
+			pd0[i * 2u] = (((m->slice.base + done + ((u64)i << 21)) >> 4) &
+				       0x0000000fffffff00ULL) | 0x09ULL |
+				      (1ULL << 36) | (0x09ULL << 56);
+		if (vgpu_rs_phys_vram_rw(d, s.pd0_pa, pd0, (size_t)s.pd0_bytes, true) ||
+		    mdev_flush_phys_mmu(d)) {
+			rc = -EIO;
+			break;
+		}
+		for (off = 0; off < len; off += SZ_1M) {
+			u32 last, raw = ~0u;
+
+			memset_io(map + off, 0, SZ_1M);
+			mb();
+			last = readl(map + off + SZ_1M - 4u);
+			rmb();
+			if (last || vgpu_rs_phys_vram_rw(d, m->slice.base + done + off + SZ_1M - 4u,
+							 &raw, 4, false) || raw) {
+				pr_err("vgpu_rs[vm%u]: compression tag wipe failed at +0x%llx (0x%08x/0x%08x)\n",
+				       m->vm_id, done + off, last, raw);
+				rc = -EIO;
+				break;
+			}
+			cond_resched();
+		}
+		done += len;
+	}
+	iounmap(map);
+	memset(pd0, 0, (size_t)s.pd0_bytes);
+	if (vgpu_rs_phys_vram_rw(d, s.pd0_pa, pd0, (size_t)s.pd0_bytes, true) ||
+	    mdev_flush_phys_mmu(d))
+		rc = -EUCLEAN;
+	kfree(pd0);
+	if (!rc)
+		pr_info("vgpu_rs[vm%u]: compression tags of %llu MiB reset in %lld ms\n",
+			m->vm_id, m->slice.size >> 20, ktime_ms_delta(ktime_get(), t0));
+	return rc;
+}
+
 void vgpu_b1w_fini(struct vgpu_rs_dev *d);
 void vgpu_b1w_fini(struct vgpu_rs_dev *d)
 {
