@@ -1346,7 +1346,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		u64 batch_pb_ext_base = ch->gp_pb_ext_base;
 		u32 batch_total_dw = 0u;
 		u32 staged_total_dw = 0u;
-		const u32 max_batch_scan_dw = VGPU_CE_SHADOW_PB_CAP_DW * 4u; /* 4 MiB scanned per doorbell */
+		const u32 max_batch_scan_dw = 16u * 1024u * 1024u;           /* 64 MiB scanned per doorbell */
 		const u32 max_batch_stage_dw = VGPU_CE_SHADOW_PB_CAP_DW;     /* 1 MiB dirty-staged (2 MiB host RAM) */
 
 	while (cur != gp_put && steps < entries && ok_all) {
@@ -1378,19 +1378,26 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 		pb_va = (mdev_is_v3(m) ? batch_pb_ext_base : 0ULL) |
 			((u64)(gpe[1] & 0xffu) << 32) | (u64)(gpe[0] & ~3u);
-		if (dw > 262144u || dw > max_batch_scan_dw - batch_total_dw) {
-			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: dw=%u batch_dw=%u gpe=[0x%x,0x%x]\n",
-					    m->vm_id, dw, batch_total_dw, gpe[0], gpe[1]);
+		if (dw > 262144u) {
+			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: dw=%u gpe=[0x%x,0x%x]\n",
+					    m->vm_id, dw, gpe[0], gpe[1]);
 			ok_all = false;
 			break;
 		}
-		batch_total_dw += dw;
 		if (dw > 0u && !vgpu_ce_batch_try_skip_dw_v1(m->ce_batch_state, dw)) {
 			u32 stack_pb[64];
 			u32 *pb;
 			bool pb_heap = false;
 			uint32_t dirty_u32 = 0u;
 			int32_t s_rc;
+
+			if (dw > max_batch_scan_dw - batch_total_dw) {
+				pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: batch_dw=%u + %u > %u\n",
+						    m->vm_id, batch_total_dw, dw, max_batch_scan_dw);
+				ok_all = false;
+				break;
+			}
+			batch_total_dw += dw;
 
 			if (dw <= ARRAY_SIZE(stack_pb)) {
 				pb = stack_pb;
