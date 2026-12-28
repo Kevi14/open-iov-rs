@@ -598,3 +598,30 @@ fn rpc_local_denies_guest_board_wide_clock_fan_and_power_controls() {
     // Read-only clock offset query stays forwarded.
     assert_eq!(classify_ctrl_local(0x2080_9030), CtrlLocalAction::Forward);
 }
+
+#[test]
+fn host_ce_scrubber_upg_255_and_chids_2040_2047_are_disjoint_from_all_16_vms() {
+    use vgpu_core::rpc_med::{
+        HOST_SCRUB_CHID_HI, HOST_SCRUB_CHID_LO, HOST_SCRUB_UPG, remap_chan_chid, remap_chan_upg,
+    };
+
+    for vm_id in 1u32..=16u32 {
+        for upg in 0u32..16u32 {
+            let cflags = 0x0020_0000u32 | (upg << 12) | (7u32 << 8);
+            let res = remap_chan_upg(cflags, vm_id);
+            if vm_id == 16 && upg == 15 {
+                assert_eq!(res, None, "VM 16 upg=15 must be rejected (reserved for host scrubber)");
+            } else {
+                assert!(matches!(res, Some((hc, _)) if ((hc >> 12) & 0x1ffu32) != HOST_SCRUB_UPG));
+            }
+        }
+        for chid in 0u32..128u32 {
+            let res = remap_chan_chid(chid, vm_id);
+            if vm_id == 16 && chid >= 120 {
+                assert_eq!(res, None, "VM 16 chid={chid} must be rejected (reserved 2040..=2047)");
+            } else {
+                assert!(matches!(res, Some((h, _)) if !(HOST_SCRUB_CHID_LO..=HOST_SCRUB_CHID_HI).contains(&h)));
+            }
+        }
+    }
+}
