@@ -1898,19 +1898,26 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 				}
 				if (seen_idx >= 0) {
 					if (!ch->shadow) {
-						bool vram_ok = true;
+						bool vram_ok = (ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]);
+						u32 want[2];
 
-						if (!ch->inst_is_sys && ch->inst_base &&
-						    ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]) {
-							u32 want0 = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
-								    (lo & 0xff8u) | 0x6u;
-							u32 want1 = (u32)(ch->mirror_pd3_dma >> 32);
+						want[0] = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
+							  (lo & 0xff8u) | 0x6u;
+						want[1] = (u32)(ch->mirror_pd3_dma >> 32);
+						if (vram_ok && !ch->inst_is_sys && ch->inst_base) {
 							u32 cur[2] = { 0, 0 };
 
 							if (vgpu_rs_phys_vram_rw(m->parent,
 										 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
-										 cur, sizeof(cur), false) == 0 &&
-							    (cur[0] != want0 || cur[1] != want1))
+										 cur, sizeof(cur), false) != 0 ||
+							    cur[0] != want[0] || cur[1] != want[1])
+								vram_ok = false;
+						} else if (vram_ok && ch->hw_inst_cpu && ch->hw_inst_sz >= PAGE_SIZE) {
+							u32 cur0 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF);
+							u32 cur1 = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + VGPU_RAMIN_PDB_OFF + 4u);
+
+							if (cur0 != want[0] || cur1 != want[1] ||
+							    mdev_ramin_mem_sc_pdbs_dirty(ch->hw_inst_cpu, ch->hw_inst_sz, want))
 								vram_ok = false;
 						}
 						if (vram_ok)
@@ -1923,13 +1930,17 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 						   ch->shadow->installed_root_dma == m->vas_sync_done.priv_dma[seen_idx]) {
 						/* Sibling shadowed CE channels sharing the same VAS only need
 						 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
-						 * pass; verify pt_mirror_gen, root DMA, and hw_inst+0x200 before skipping. */
-						u32 want0 = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
-							    (lo & 0xff8u) | 0x6u;
-						u32 want1 = (u32)(ch->shadow->installed_root_dma >> 32);
-						u32 cur0 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
-						u32 cur1 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x204u);
-						if (cur0 == want0 && cur1 == want1)
+						 * pass; verify pt_mirror_gen, root DMA, hw_inst+0x200, and SC_PDB(0..63). */
+						u32 want[2];
+						u32 cur0, cur1;
+
+						want[0] = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
+							  (lo & 0xff8u) | 0x6u;
+						want[1] = (u32)(ch->shadow->installed_root_dma >> 32);
+						cur0 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
+						cur1 = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x204u);
+						if (cur0 == want[0] && cur1 == want[1] &&
+						    !mdev_ramin_mem_sc_pdbs_dirty(ch->shadow->hw_inst_cpu, PAGE_SIZE, want))
 							continue;
 					}
 					if (m->vas_sync_done.dma[seen_idx] != 0ULL) {
