@@ -12,14 +12,15 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 
 ---
 
-## Help Us Test Your GPU ([`v0.7.0-alpha.3`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.3))
+## Help Us Test Your GPU ([`v0.8.0-alpha.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.0-alpha.1))
 
 > [!TIP]
 > **Have an NVIDIA RTX 20xx / GTX 16xx, RTX 30xx, RTX 40xx, or RTX 50xx GPU and a Linux host (`kernel >= 6.13`)? We would love your help testing!**
 
 So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU104`)**, **RTX 3090 (`GA102`)**, **RTX 5090 (`GB202`)**, and **NVIDIA DGX Spark GB10 (`GB20B`)**). Family-level experimental admission is enabled for **231 discrete NVIDIA `570.144` PCI IDs** across desktop, workstation, and mobile cards so you can test directly without waiting for per-SKU patches:
 
-- **Verified on real hardware:** GeForce RTX 2080 SUPER Max-Q (`TU104`), GeForce RTX 3090 (`GA102`), GeForce RTX 5090 (`GB202`), NVIDIA DGX Spark GB10 (`GB20B`, `aarch64`)
+- **Maintainer-verified on real hardware:** GeForce RTX 2080 SUPER Max-Q (`TU104`), GeForce RTX 3090 (`GA102`), GeForce RTX 5090 (`GB202`), NVIDIA DGX Spark GB10 (`GB20B`, `aarch64`)
+- **Community-reported working (Linux):** RTX A6000 (`#52`), RTX 3060 LHR (`#55`), RTX 4060 (`#62`), RTX 5070 (`#54`)
 - **Needs community testing (experimental / untested):**
   - **RTX 20-series / GTX 16-series / Turing (`TU10x`/`TU11x`, 82 PCI IDs):** TITAN RTX, RTX 2080 Ti / 2080 / 2070 / 2060, GTX 1660 / 1650, Quadro RTX 8000–4000, Tesla T4, T1000–T400, and Turing Laptop GPUs
   - **RTX 30-series / Ampere (`GA10x`, 85 PCI IDs):** RTX 3080 Ti / 3080 / 3070 Ti / 3070 / 3060 Ti / 3060 / 3050, RTX A6000–A400, A40/A10/A16, and 30xx Laptop GPUs
@@ -29,7 +30,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 
 **How to try it & report back:**
 0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
-1. Grab the prebuilt DKMS bundle from **[Release `v0.7.0-alpha.3`](https://github.com/luke/open-iov-rs/releases/tag/v0.7.0-alpha.3)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
+1. Grab the prebuilt DKMS bundle from **[Release `v0.8.0-alpha.1`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.0-alpha.1)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
 2. Load, create a slice, boot a guest (`570.144` Linux or `572.83` Windows), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
    - `lspci -nn | grep -i nvidia` and `uname -r`
