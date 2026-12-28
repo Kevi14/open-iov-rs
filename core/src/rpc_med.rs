@@ -57,6 +57,9 @@ pub enum CtrlLocalAction {
     EmulateUvmOk,
     /// Physical NVLink link-training RPC (`0x20800a24`): return `0x56` inside CTRL status.
     EmulateNvlinkNotSupported,
+    /// Board-wide clock, fan, or power-limit mutation shared by all tenants:
+    /// return `NV_ERR_NOT_SUPPORTED` (`0x56`) inside CTRL status without forwarding.
+    BoardSettingNotSupported,
     /// Forward (with normal allowlist/handle/buffer mediation) to host GSP-RM.
     Forward,
 }
@@ -77,6 +80,11 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
             <==> matches!(r, CtrlLocalAction::EmulateUvmOk),
         (cmd == 0x2080_0a24u32)
             <==> matches!(r, CtrlLocalAction::EmulateNvlinkNotSupported),
+        (cmd == 0x2080_d031u32
+            || cmd == 0x2080_a801u32
+            || cmd == 0x2080_c531u32
+            || cmd == 0x2080_e61eu32)
+            <==> matches!(r, CtrlLocalAction::BoardSettingNotSupported),
 {
     if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 {
         CtrlLocalAction::DisplaylessNotSupported
@@ -91,6 +99,12 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
         CtrlLocalAction::EmulateUvmOk
     } else if cmd == 0x2080_0a24u32 {
         CtrlLocalAction::EmulateNvlinkNotSupported
+    } else if cmd == 0x2080_d031u32
+        || cmd == 0x2080_a801u32
+        || cmd == 0x2080_c531u32
+        || cmd == 0x2080_e61eu32
+    {
+        CtrlLocalAction::BoardSettingNotSupported
     } else {
         CtrlLocalAction::Forward
     }

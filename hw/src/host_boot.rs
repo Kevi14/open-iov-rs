@@ -325,6 +325,7 @@ impl HostBootFsm {
     ///   `NV_THERM_I2CS_SCRATCH == 0xff` (FSP secure boot complete), and GSP
     ///   `RISCV_CPUCTL` either target-mask-locked to FSP (`0xbadf41xx`) or
     ///   inactive (`ACTIVE_STAT == 0`).
+    #[allow(clippy::too_many_lines)]
     pub fn check_clean_board<M: Mmio>(&mut self, mmio: &M) -> Result<u32, HwError> {
         if self.state != HostBootState::Unchecked {
             return Err(HwError::InvalidParam);
@@ -367,8 +368,21 @@ impl HostBootFsm {
                     return Err(HwError::DirtyBoard);
                 }
 
-                let riscv_ctl = read_mmio_checked(mmio, REG_GSP_RISCV_CPUCTL)?;
-                if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
+                // On a cold Ada Lovelace (AD10x) board, GSP RISC-V registers can be
+                // PLM read-locked out of reset (`0xbadf5620`, observed on AD107 #53).
+                // WPR2_ADDR_HI is already verified clear above, so GSP-RM cannot be
+                // active; accept ONLY the PLM read-lock PRI sentinel (`0xbadf56xx`)
+                // on Ada while keeping other PRI errors (timeouts, bus faults,
+                // live-GSP `0xbadf6003`) and GA102 strictly fail-closed.
+                let riscv_ctl = mmio.read32(REG_GSP_RISCV_CPUCTL);
+                if is_pri_error(riscv_ctl) {
+                    let is_ada_plm_read_lock = self.profile == SupportedProfile::Ad102Rtx4090
+                        && (riscv_ctl & 0xffff_ff00) == 0xbadf_5600;
+                    if !is_ada_plm_read_lock {
+                        self.state = HostBootState::Faulted;
+                        return Err(HwError::PriError);
+                    }
+                } else if (riscv_ctl & RISCV_CPUCTL_ACTIVE_STAT) != 0 {
                     self.state = HostBootState::Faulted;
                     return Err(HwError::DirtyBoard);
                 }

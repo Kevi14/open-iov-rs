@@ -5,7 +5,7 @@
 Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** level (`nvidia/tu102/gsp/*-570.144.bin` across Turing `TU10x`, `nvidia/tu116/gsp/*-570.144.bin` across Turing `TU11x`, `nvidia/ga102/gsp/*-570.144.bin` across Ampere `GA10x`, `nvidia/ad102/gsp/*-570.144.bin` across Ada Lovelace `AD10x`, and `nvidia/gb202/gsp/*-570.144.bin` across Blackwell `GB202`/`GB203`/`GB205`), `open-iov-rs` admits the full official NVIDIA `570.144` `TU10x`/`TU11x`, `GA10x`, `AD10x`, and `GB20x` families (231 discrete PCI IDs) plus the DGX Spark `GB20B` SoC (`0x2e12`).
 
 > [!IMPORTANT]
-> Only the **4 Verified GPUs** below have been tested end-to-end on physical hardware by the maintainers. All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
+> The **4 Maintainer-Verified GPUs** below are tested on every release by the maintainers, and **6 additional GPUs** have live **Community-Tested** reports (RTX A6000, RTX 3080, RTX 3070 Ti, RTX 3060 LHR, RTX 4060, and RTX 5070). All other admitted cards are **Experimental / Untested** — they share the same silicon architecture, GSP firmware, and GMMU format, and are admitted so the community can test them without waiting for per-SKU patches. **Please open a GitHub issue or PR with your test results (whether it worked or not!) so we can update this table.**
 
 ---
 
@@ -13,7 +13,8 @@ Because NVIDIA's `570.144` GSP firmware is shared at the **silicon family** leve
 
 | Status | Meaning |
 | :--- | :--- |
-| **Verified** | Tested end-to-end on real hardware: host GSP-RM boot, VFIO-mdev slice creation, Linux/Windows guest driver init, CUDA/Vulkan/OpenGL workloads, and clean teardown (`WPR2_HI=0x00000000`). |
+| **Verified** | Tested end-to-end on real hardware by maintainers: host GSP-RM boot, VFIO-mdev slice creation, Linux/Windows guest driver init, CUDA/Vulkan/OpenGL workloads, and clean teardown (`WPR2_HI=0x00000000`). |
+| **Community-Tested** | Live hardware test report submitted via GitHub Issue/PR with working Linux (and/or Windows) guest workloads; see linked issue/PR for exact environment and caveats. |
 | **Experimental (Untested)** | Admitted in `hw/src/chip.rs` (`pci_expected_chip`) with family firmware (`570.144`), host-derived guest PCI/BAR0 identity, and dynamic mdev VRAM sizing — awaiting real-hardware community verification. |
 | **Not Supported (Fail-Closed)** | Intentionally rejected before driver unbind or MMIO access (different architecture, different GMMU/boot protocol, or firmware newer than `570.144`). |
 
@@ -98,13 +99,13 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 | :---: | :--- | :---: | :---: |
 | `10de:2204` | GeForce RTX 3090 | Desktop | **Verified** |
 | `10de:2203` | GeForce RTX 3090 Ti | Desktop | Experimental (Untested) |
-| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | Experimental (Untested) |
+| `10de:2206` | GeForce RTX 3080 (10 GB) | Desktop | **Community-Tested** (2× Linux VM CUDA + NVENC/NVDEC, [#47](https://github.com/luke/open-iov-rs/pull/47) by `@0ut5ider`; managed-memory `FAULT_PDE` noted) |
 | `10de:2207` | GeForce RTX 3070 Ti (GA102) | Desktop | Experimental (Untested) |
 | `10de:2208` | GeForce RTX 3080 Ti | Desktop | Experimental (Untested) |
 | `10de:220a` | GeForce RTX 3080 (12 GB) | Desktop | Experimental (Untested) |
 | `10de:220d` | CMP 90HX | Mining / Compute | Experimental (Untested) |
 | `10de:2216` | GeForce RTX 3080 LHR | Desktop | Experimental (Untested) |
-| `10de:2230` | RTX A6000 (48 GB) | Workstation | Experimental (Untested) |
+| `10de:2230` | RTX A6000 (48 GB) | Workstation | **Community-Tested** (Linux CUDA + Vulkan 1.4 + OpenGL 4.6 + clean rebind, [#52](https://github.com/luke/open-iov-rs/issues/52) by `@dev-joss`) |
 | `10de:2231` | RTX A5000 (24 GB) | Workstation | Experimental (Untested) |
 | `10de:2232` | RTX A4500 (20 GB) | Workstation | Experimental (Untested) |
 | `10de:2233` | RTX A5500 (24 GB) | Workstation | Experimental (Untested) |
@@ -126,7 +127,7 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 
 | PCI ID | Model | Form Factor | Status |
 | :---: | :--- | :---: | :---: |
-| `10de:2482` | GeForce RTX 3070 Ti | Desktop | Experimental (Untested) |
+| `10de:2482` | GeForce RTX 3070 Ti | Desktop | **Community-Tested** (Linux `570.144` guest NVML + clean teardown, [#45](https://github.com/luke/open-iov-rs/pull/45) by `@SnotacusNexus`) |
 | `10de:2484` | GeForce RTX 3070 | Desktop | Experimental (Untested) |
 | `10de:2486` | GeForce RTX 3060 Ti | Desktop | Experimental (Untested) |
 | `10de:2487` | GeForce RTX 3060 (GA104) | Desktop | Experimental (Untested) |
@@ -156,7 +157,7 @@ All Ampere `GA10x` cards below use the `nvidia/ga102/gsp/*-570.144.bin` firmware
 | PCI ID | Model | Form Factor | Status |
 | :---: | :--- | :---: | :---: |
 | `10de:2503` | GeForce RTX 3060 (12 GB) | Desktop | Experimental (Untested) |
-| `10de:2504` | GeForce RTX 3060 LHR (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2504` | GeForce RTX 3060 LHR (12 GB) | Desktop | **Community-Tested** (2× Linux VM CUDA + VirtualGL + NVENC; Windows Server 2022 + Win10 CUDA/D3D11 with `#55` fix, [#55](https://github.com/luke/open-iov-rs/issues/55) by `@LoveSiick`) |
 | `10de:2507` | GeForce RTX 3050 (8 GB) | Desktop | Experimental (Untested) |
 | `10de:2508` | GeForce RTX 3050 OEM | Desktop | Experimental (Untested) |
 | `10de:2520` | GeForce RTX 3060 Laptop GPU | Mobile | Experimental (Untested) |
@@ -273,7 +274,7 @@ All Ada Lovelace `AD10x` cards below use the `nvidia/ad102/gsp/*-570.144.bin` fi
 
 | PCI ID | Model | Form Factor | Status |
 | :---: | :--- | :---: | :---: |
-| `10de:2882` | GeForce RTX 4060 (8 GB) | Desktop | Experimental (Untested) |
+| `10de:2882` | GeForce RTX 4060 (8 GB) | Desktop | **Community-Tested** (Linux + Windows 11 with Ada clean-board fix, [#53](https://github.com/luke/open-iov-rs/issues/53) by `@SirColeslaw` & [#62](https://github.com/luke/open-iov-rs/pull/62) by `@Kevi14`) |
 | `10de:28a0` | GeForce RTX 4060 Laptop GPU | Mobile | Experimental (Untested) |
 | `10de:28a1` | GeForce RTX 4050 Laptop GPU | Mobile | Experimental (Untested) |
 | `10de:28a3` | GeForce RTX 3050 A Laptop GPU (AD107M) | Mobile | Experimental (Untested) |
@@ -317,7 +318,7 @@ All discrete Blackwell `GB20x` cards below use the `nvidia/gb202/gsp/*-570.144.b
 
 | PCI ID | Model | Form Factor | Status |
 | :---: | :--- | :---: | :---: |
-| `10de:2f04` | GeForce RTX 5070 (12 GB) | Desktop | Experimental (Untested) |
+| `10de:2f04` | GeForce RTX 5070 (12 GB) | Desktop | **Community-Tested** (Linux CUDA + Vulkan + OpenGL, [#54](https://github.com/luke/open-iov-rs/issues/54) by `@Marnex-0`) |
 | `10de:2f18` | GeForce RTX 5070 Ti Laptop GPU | Mobile | Experimental (Untested) |
 | `10de:2f58` | GeForce RTX 5070 Ti Laptop GPU | Mobile | Experimental (Untested) |
 

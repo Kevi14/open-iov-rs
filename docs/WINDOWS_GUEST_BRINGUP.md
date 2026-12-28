@@ -53,6 +53,18 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
 
 ---
 
-## 4. Reproduction Script
+## 4. Upgrade Notes & Windows 11 26H2 Status
+
+- **v0.8 Subsystem ID Reflection (`#57`) on Pre-Existing RTX 3090 Windows VMs:**
+  - `open-iov-rs` v0.8 reflects the physical RTX 3090 board's real PCI Subsystem Vendor/Device ID into the mediated device (instead of pinning Gigabyte `1458:4044`).
+  - Fresh Windows installations match the host board's real `SUBSYS_*` entry in `nv_dispi.inf` automatically (verified on ASUS Turbo RTX 3090 `1043:87d5`).
+  - **Existing pre-v0.8 Windows VMs** on non-Gigabyte RTX 3090 boards will enumerate a new PnP device instance (`PCI\VEN_10DE&DEV_2204&SUBSYS_<REAL_BOARD>`) on first boot after upgrading. Set `EnableGpuFirmware=1` (DWORD) on the new Display Class key before re-enabling the NVIDIA `572.83` driver so `nvlddmkm.sys` does not fall back to legacy non-GSP mode (`0x00820434`).
+- **Windows 11 26H2 (`Build 26300`, WDDM 3.2, `#55`):**
+  - Windows Server 2022 (`20348`, WDDM 3.0) + `572.83` is fully verified (CUDA, D3D11, WebGL2, concurrent Linux, 0 Event 4101, 0 MMU faults).
+  - On Windows 11 26H2 (`26300`, WDDM 3.2), `v0.8` resolves the shadow-CE mid-batch unsatisfied-`SEMAPHORE_ACQUIRE` circular deadlock (`ho=0xff04000a` `ce_pt shadow wait timeout`) and discrete-VRAM PD1 reserved-slot mirroring. A remaining WDDM 3.2 GR0 channel-scheduling hang (`CHRAM[3]=0x010a`) during `DxgkDdiStartDevice` is actively tracked in [#55](https://github.com/luke/open-iov-rs/issues/55).
+
+---
+
+## 5. Reproduction Script
 
 See [`scripts/win_guest_bringup.sh`](../scripts/win_guest_bringup.sh) for the unattended UEFI OVMF Windows Server 2022 Evaluation + OpenSSH provisioning harness used on `kpg-epyc-01`.

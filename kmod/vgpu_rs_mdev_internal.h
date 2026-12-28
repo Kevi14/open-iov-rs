@@ -255,6 +255,9 @@ struct vgpu_rs_mdev {
 	struct list_head var_run_list;
 	struct rb_root run_rb;
 	u32 run_count;
+	/* Direct-mapped negative cache of 2 MiB blocks that did not coalesce into a
+	 * single contiguous DMA run (`base2m | 1`), protected by pin_lock. */
+	u64 run_fail[1024];
 	u32 var_run_count;
 	/* Dedicated read-only 4 KiB external VFIO pins for guest SYS PT metadata
 	 * (no GPU DMA mapping, refcounted per mirror PT node, Astra PR4 R5 #2/#3). */
@@ -418,6 +421,7 @@ struct vgpu_rs_mdev {
 		u64 ce_dirty_seq;
 		u64 ce_dirty_overlay_seq; /* exact overlay owner_seq bound to ce_dirty_state (Astra R6 #8) */
 		bool ce_dirty_unapplied_pt;
+		bool ce_dirty_unsat_acq; /* in-flight shadow CE batch waits on cross-channel SEMAPHORE_ACQUIRE */
 		u64 pending_submit_seq;
 		bool pending_submit_canceled; /* set by dma_unmap; owner retains lock until rollback (Astra R4 #10) */
 		bool rescan_requested; /* latched if a second doorbell arrives during pending_submit_seq (Astra PR4 R2 #9) */
@@ -828,7 +832,8 @@ bool mdev_has_any_shadow_locked(struct vgpu_rs_mdev *m);
 bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 						      struct vgpu_guest_chan *ch,
 						      bool extra_unapplied_pt);
-bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims);
+bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims,
+			       bool allow_unsat_skip);
 void mdev_drain_idle_shadow_phys_sys(struct vgpu_rs_mdev *m);
 bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m);
 void mdev_free_staged_pres(struct list_head *pres);

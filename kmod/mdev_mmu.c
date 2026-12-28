@@ -1662,6 +1662,37 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		    mdev_fbheap_in_slice(d, &m->slice,
 					 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
 					 VGPU_RAMIN_PDB_SIZE)) {
+			if (!need_install) {
+				u32 cur_pdb[2] = { 0, 0 };
+				u32 cur_sc[16 * 4];
+				u32 blk, sci;
+
+				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+							 cur_pdb, sizeof(cur_pdb), false) == 0 &&
+				    (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
+					pr_warn_ratelimited("vgpu_rs[vm%u]: VRAM inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
+							    m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
+					need_install = true;
+				}
+				for (blk = 0; !need_install && blk < 64u; blk += 16u) {
+					u64 sc_off = m->slice.base + ch->inst_base +
+						     VGPU_RAMIN_SC_PDB_OFF + (u64)blk * 16ULL;
+
+					if (!mdev_fbheap_in_slice(d, &m->slice, sc_off, sizeof(cur_sc)) ||
+					    vgpu_rs_phys_vram_rw(d, sc_off, cur_sc, sizeof(cur_sc), false) != 0)
+						break;
+					for (sci = 0; sci < 16u; sci++) {
+						u32 sc_lo = cur_sc[sci * 4u + 0u];
+						u32 sc_hi = cur_sc[sci * 4u + 1u];
+
+						if ((sc_lo & 3u) != VGPU_RAMIN_SC_PDB_INVALID &&
+						    (sc_lo != new_pdb[0] || sc_hi != new_pdb[1])) {
+							need_install = true;
+							break;
+						}
+					}
+				}
+			}
 			if (need_install) {
 				int rrc = mdev_ramin_vram_update_pdbs(m, ch->inst_base,
 								      new_pdb, false);
@@ -1823,7 +1854,7 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 	u64 vas_t0 = ktime_get_ns();
 	bool ce_still_pending;
 	atomic_xchg(&m->pt_vram_dirty, 0);
-	ce_still_pending = mdev_drain_inflight_ce_pt(m, &drain_claims);
+	ce_still_pending = mdev_drain_inflight_ce_pt(m, &drain_claims, true);
 	if (ce_still_pending)
 		atomic_set(&m->pt_vram_dirty, 1);
 	m->pt_any_changed = false;
@@ -1866,17 +1897,33 @@ int mdev_sync_all_vas(struct vgpu_rs_mdev *m)
 					}
 				}
 				if (seen_idx >= 0) {
-					if (!ch->shadow)
-						continue;
-					/* Sibling shadowed CE channels sharing the same VAS only need
-					 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
-					 * pass; verify pt_mirror_gen, root DMA, and hw_inst+0x200 before skipping. */
-					if (m->vas_sync_done.shadow_synced[seen_idx] &&
-					    ch->shadow->priv_vas_installed &&
-					    ch->shadow->hw_inst_cpu &&
-					    m->vas_sync_done.mirror_gen[seen_idx] == READ_ONCE(m->pt_mirror_gen) &&
-					    ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx] &&
-					    ch->shadow->installed_root_dma == m->vas_sync_done.priv_dma[seen_idx]) {
+					if (!ch->shadow) {
+						bool vram_ok = true;
+
+						if (!ch->inst_is_sys && ch->inst_base &&
+						    ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx]) {
+							u32 want0 = (u32)(ch->mirror_pd3_dma & ~0xfffULL) |
+								    (lo & 0xff8u) | 0x6u;
+							u32 want1 = (u32)(ch->mirror_pd3_dma >> 32);
+							u32 cur[2] = { 0, 0 };
+
+							if (vgpu_rs_phys_vram_rw(m->parent,
+										 m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
+										 cur, sizeof(cur), false) == 0 &&
+							    (cur[0] != want0 || cur[1] != want1))
+								vram_ok = false;
+						}
+						if (vram_ok)
+							continue;
+					} else if (m->vas_sync_done.shadow_synced[seen_idx] &&
+						   ch->shadow->priv_vas_installed &&
+						   ch->shadow->hw_inst_cpu &&
+						   m->vas_sync_done.mirror_gen[seen_idx] == READ_ONCE(m->pt_mirror_gen) &&
+						   ch->mirror_pd3_dma == m->vas_sync_done.dma[seen_idx] &&
+						   ch->shadow->installed_root_dma == m->vas_sync_done.priv_dma[seen_idx]) {
+						/* Sibling shadowed CE channels sharing the same VAS only need
+						 * one full mirror + shared shadow root sync per mdev_sync_all_vas()
+						 * pass; verify pt_mirror_gen, root DMA, and hw_inst+0x200 before skipping. */
 						u32 want0 = (u32)(ch->shadow->installed_root_dma & ~0xfffULL) |
 							    (lo & 0xff8u) | 0x6u;
 						u32 want1 = (u32)(ch->shadow->installed_root_dma >> 32);

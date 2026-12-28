@@ -679,19 +679,22 @@ fn handle_run_virt_launch<O: CeScanOps>(
         st.precopy_log.mark_barrier();
         match ops.walk_chan_va(dst_va) {
             CeWalkResult::Found(phys_pa, dst_sys) => {
-                if !dst_sys && (ops.test_bloom(phys_pa) & CE_BLOOM_PT) != 0 {
+                let bloom = if dst_sys { 0 } else { ops.test_bloom(phys_pa) };
+                if (bloom & (CE_BLOOM_PT | CE_BLOOM_BAR)) != 0 {
                     st.batch_dirty_full = true;
                     st.batch_sem_valid = false;
                     st.batch_touched_pt = true;
                     st.batch_unapplied_pt = true;
+                    if (bloom & CE_BLOOM_BAR) != 0 {
+                        st.batch_dirty_bar = true;
+                    }
                 } else if st.fence_pending {
                     record_2m_miss_slots(st, dst_va, dst_span, false);
                     st.batch_pre_copied = true;
                 }
             }
             CeWalkResult::Absent => {
-                record_2m_miss_slots(st, dst_va, dst_span, false);
-                st.batch_dirty_full = true;
+                record_2m_miss_slots(st, dst_va, dst_span, true);
                 st.batch_pre_copied = true;
             }
             CeWalkResult::Error => {
@@ -1412,7 +1415,8 @@ fn ce_handle_one_method<O: CeScanOps>(
                 }
             }
 
-            if ((val >> 3) & 3u32) != 0 {
+            let sem_type = (val >> 3) & 3u32;
+            if sem_type != 0 {
                 let sva = if st.is_shadowed {
                     let Some(v) = shadow_ce_sem_va_check(st.regs.ce_sem_hi, st.regs.ce_sem_lo) else {
                         return st.fail(
@@ -1430,7 +1434,13 @@ fn ce_handle_one_method<O: CeScanOps>(
                     }
                     v
                 };
-                if sva != 0 {
+                // Only record 32-bit unconditional semaphore payload polling for
+                // ONE_WORD(1) / FOUR_WORD(2) non-reduction, non-64-bit releases.
+                // CONDITIONAL_INTR(3), atomic reductions (bit 19), and 64-bit
+                // releases (bit 27) do not write 32-bit ce_sem_pay unconditionally.
+                let is_simple_32b_rel = (sem_type == 1u32 || sem_type == 2u32)
+                    && (val & ((1u32 << 19) | (1u32 << 27))) == 0u32;
+                if sva != 0 && is_simple_32b_rel {
                     st.batch_sem_va = sva;
                     st.batch_sem_val = st.regs.ce_sem_pay;
                     st.batch_sem_valid = true;
@@ -2496,12 +2506,12 @@ mod tests {
         assert!(ring_checked);
 
         // 13. LAUNCH_DMA bitfield decoding per NVIDIA 570.144 clc7b5.h (Astra PR #4 R3 #1):
-        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR) -> REJECT
+        //     - SEMAPHORE_TYPE[4:3]=3 (CONDITIONAL_INTR, Vulkan timeline semaphores) -> ACCEPT
+        //       unless the semaphore target lies in the shadow VA hole
         //     - INTERRUPT_TYPE[6:5]=3 (invalid) -> REJECT
         //     - VPRMODE[23:22]=1 -> REJECT
         //     - Valid FLUSH_TYPE[25] | DISABLE_PLC[26] | SEMAPHORE_PAYLOAD_SIZE[27] -> ACCEPT
         for &bad_launch in &[
-            (3u32 << 3) | (1u32 << 7) | (1u32 << 8) | 2u32,  // SEMAPHORE_TYPE = 3
             (3u32 << 5) | (1u32 << 7) | (1u32 << 8) | 2u32,  // INTERRUPT_TYPE = 3
             (1u32 << 22) | (1u32 << 7) | (1u32 << 8) | 2u32, // VPRMODE = VPR_VID2VID
             (1u32 << 24) | (1u32 << 7) | (1u32 << 8) | 2u32, // RESERVED_START_OF_COPY
@@ -2532,6 +2542,32 @@ mod tests {
                 valid_launch,
             ];
             assert!(ce_scan_pb_v1(&mut st_ok, &mut ops, &mut pb_ok).ok);
+        }
+        // Vulkan timeline semaphore release (SEMAPHORE_TYPE=3, LAUNCH_DMA=0x0800_001c):
+        // allowed for normal guest VA, still rejected when targeting SHADOW_VA_HOLE_BASE.
+        {
+            let mut st_sem_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_sem_ok.is_shadowed = true;
+            let mut pb_sem_ok = [
+                inc_hdr(4, 0x0240, 3),
+                0x0000_0001, 0x0000_2000, 1,
+                inc_hdr(4, 0x0300, 1),
+                0x0800_001c,
+            ];
+            assert!(ce_scan_pb_v1(&mut st_sem_ok, &mut ops, &mut pb_sem_ok).ok);
+
+            let mut st_sem_hole = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_sem_hole.is_shadowed = true;
+            let hole_hi = u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE >> 32).unwrap_or(0);
+            let hole_lo = u32::try_from(vgpu_core::gmmu_ga102::SHADOW_VA_HOLE_BASE & 0xffff_ffff).unwrap_or(0);
+            let mut pb_sem_hole = [
+                inc_hdr(4, 0x0240, 3),
+                hole_hi, hole_lo, 1,
+                inc_hdr(4, 0x0300, 1),
+                0x0800_001c,
+            ];
+            assert!(!ce_scan_pb_v1(&mut st_sem_hole, &mut ops, &mut pb_sem_hole).ok);
+            assert_eq!(st_sem_hole.fail_reason, CeFailReason::ShadowHoleBlocked);
         }
 
         // 14. Physical relocation updates persistent scanner regs to exact emitted
@@ -2712,6 +2748,46 @@ mod tests {
                 assert!(!ce_scan_pb_v1(&mut st_bad, &mut ops17, &mut pb_bad).ok, "must reject 0x{bad_sd:08x}");
                 assert_eq!(st_bad.fail_reason, CeFailReason::InvalidHeader);
             }
+        }
+
+        // 18. Regression for #55: large (>64 KiB) unmapped DST_VIRT records missed 2 MiB
+        //     VA slots WITHOUT forcing batch_dirty_full unless miss_vas overflows (>64 slots).
+        {
+            let mut st_miss = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_miss.is_shadowed = true;
+            // 2 MiB virtual copy to unmapped VA 0x0000_0002_0000_0000 (1 x 2 MiB slot)
+            let mut pb_miss = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000, // SRC VA
+                0x0000_0002, 0x0000_0000, // DST VA (unmapped in MockCeOps)
+                0x0020_0000, 0x0020_0000, 0x0020_0000, 1,
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 7) | (1u32 << 8) | 2u32, // SRC=VIRT, DST=VIRT, NON_PIPELINED
+            ];
+            let r_miss = ce_scan_pb_v1(&mut st_miss, &mut ops, &mut pb_miss);
+            assert!(r_miss.ok);
+            assert!(st_miss.batch_pre_copied);
+            assert_eq!(st_miss.miss_va_cnt, 1);
+            assert_eq!(st_miss.miss_vas[0], 0x0000_0002_0000_0000);
+            assert!(
+                !st_miss.batch_dirty_full,
+                "bounded unmapped DST_VIRT must track miss_vas instead of forcing full PT resync"
+            );
+
+            // Overflowing > 64 x 2 MiB (>128 MiB) unmapped DST_VIRT MUST still fall back to batch_dirty_full.
+            let mut st_ovf = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st_ovf.is_shadowed = true;
+            let mut pb_ovf = [
+                inc_hdr(4, 0x0400, 8),
+                0x0000_0001, 0x0000_0000,
+                0x0000_0002, 0x0000_0000,
+                0x0020_0000, 0x0020_0000, 0x0020_0000, 65, // 65 x 2 MiB = 130 MiB (> CE_BATCH_MAX_MISS_VAS)
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 9) | (1u32 << 7) | (1u32 << 8) | 2u32, // MULTI_LINE | SRC=VIRT | DST=VIRT | NON_PIPELINED
+            ];
+            let r_ovf = ce_scan_pb_v1(&mut st_ovf, &mut ops, &mut pb_ovf);
+            assert!(r_ovf.ok);
+            assert!(st_ovf.batch_dirty_full, "overflowing miss_vas must fall back to full PT resync");
         }
     }
 }

@@ -335,6 +335,7 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 
 	ch->ce_dirty_overlay_seq = 0ULL;
 	ch->ce_dirty_unapplied_pt = false;
+	ch->ce_dirty_unsat_acq = false;
 	ch->ce_dirty_state = 0u;
 	ch->ce_sem_valid = false;
 	ch->ce_dirty_bar = false;
@@ -343,7 +344,8 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 	return need_rec;
 }
 
-bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims)
+bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims,
+			       bool allow_unsat_skip)
 {
 	static u32 wait_to_log = 0;
 	bool any_pending = false;
@@ -357,21 +359,26 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			continue;
 
 		if (ch->shadow) {
-			u32 tries;
+			bool skip_wait = allow_unsat_skip &&
+					 ch->ce_dirty_unsat_acq &&
+					 !ch->ce_dirty_unapplied_pt;
+			u32 tries, max_tries = skip_wait ? 1u : 2500u;
 			u64 cseq = 0;
-			for (tries = 0; tries < 2500u; tries++) {
+			for (tries = 0; tries < max_tries; tries++) {
 				cseq = vgpu_ce_shadow_read_completed_seq(ch->shadow);
 				if (cseq >= ch->ce_dirty_seq) {
 					(void)mdev_reap_shadow_chan_locked(m, ch);
 					done = true;
 					break;
 				}
+				if (tries + 1u >= max_tries)
+					break;
 				if (tries < 250u)
 					udelay(2);
 				else
 					usleep_range(50, 100);
 			}
-			if (!done && wait_to_log < 4u) {
+			if (!done && !skip_wait && wait_to_log < 4u) {
 				pr_info("vgpu_rs[vm%u]: ce_pt shadow wait timeout ho=0x%x cseq=%llu want=%llu\n",
 					m->vm_id, ch->ho, cseq, ch->ce_dirty_seq);
 				wait_to_log++;
@@ -894,19 +901,15 @@ static uint32_t mdev_ce_wait_acq_cb(void *vctx, uint64_t sva, uint32_t want)
 {
 	struct vgpu_ce_scan_cb_ctx *c = vctx;
 	u32 cur_sv = 0;
-	int aw;
 
 	if (!sva)
 		return 0u;
+	/* Non-blocking single check: chan_lock is held during pushbuffer scan.
+	 * The GPU waits for the ACQUIRE itself; batches with unapplied PT writes
+	 * or missed VAs poll unlocked in the doorbell retry loop. */
 	if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
 	    (s32)(cur_sv - want) >= 0)
 		return 1u;
-	for (aw = 0; aw < 20; aw++) {
-		usleep_range(40, 80);
-		if (!mdev_ce_rw_va(c->m, c->ch, sva, &cur_sv, 4, false) &&
-		    (s32)(cur_sv - want) >= 0)
-			return 1u;
-	}
 	return 0u;
 }
 
@@ -1857,6 +1860,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 			*io_overlay_seq = 0ULL;
 		ch->ce_dirty_unapplied_pt = (sum->batch_unapplied_pt != 0u ||
 					     (sum->batch_touched_pt != 0u && !sum->batch_pre_copied));
+		ch->ce_dirty_unsat_acq = (sum->batch_unsat_acq != 0u);
 		ch->ce_dirty_state = 1u;
 		if (sum->batch_touched_pt)
 			atomic_set(&m->pt_vram_dirty, 1);
@@ -2474,9 +2478,20 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		tk.vm_quarantined = 0u;
 		wait_ci = ci;
 		wait_incarnation = ch->submit.incarnation;
-		wait_trusted = wait_trusted || (sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u);
+		/* If a WDDM paging CE batch contains an unsatisfied cross-channel
+		 * SEMAPHORE_ACQUIRE AND has no unapplied PT writes (all PT updates
+		 * were already pre-copied and mirrored before publication), publish
+		 * asynchronously rather than stalling the guest vCPU inside the
+		 * doorbell handler — the semaphore producer (e.g. peer GR0) may not
+		 * have been rung yet (#55). If unapplied PT writes remain, always
+		 * wait for trusted completion so peer channels never execute against
+		 * stale host PTs. */
 		wait_unapplied_pt = (sum.batch_unapplied_pt != 0u ||
 				     (sum.batch_touched_pt != 0u && !sum.batch_pre_copied));
+		wait_trusted = wait_trusted ||
+			       wait_unapplied_pt ||
+			       (sum.batch_unsat_acq == 0u &&
+				(sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
 
 		if (sum.batch_pre_copied ||
 		    m->mmu_flush_pending ||
@@ -2494,8 +2509,13 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			sc->staged_valid = true;
 			/* Copy bounded dirty-page summary into ticket-owned storage BEFORE
 			 * unlocking chan_lock so another channel's scan can NEVER clobber
-			 * our dirty set; fall back conservatively to full resync on overflow. */
-			if (sum.batch_dirty_full || sum.miss_va_cnt > 0u ||
+			 * our dirty set; mark missed VA paths dirty directly instead of
+			 * forcing a full PT resync, falling back to full resync on overflow (#55). */
+			if (!sum.batch_dirty_full && sum.miss_va_cnt > 0u) {
+				for (di = 0; di < sum.miss_va_cnt; di++)
+					mdev_mark_va_path_dirty(m, ch, m->ce_batch_miss_vas[di]);
+			}
+			if (sum.batch_dirty_full ||
 			    sum.dirty_cnt > ARRAY_SIZE(sc->staged_dirty_pages)) {
 				sc->staged_dirty_full = true;
 				sc->staged_dirty_cnt = 0u;

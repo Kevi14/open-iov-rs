@@ -583,3 +583,18 @@ fn release_zero_fb_happy_path_and_quarantine() {
     assert_eq!(bad.state, ReleaseState::Quarantined);
     assert_ne!(bad.state, ReleaseState::Scrubbed);
 }
+
+#[test]
+fn rpc_local_denies_guest_board_wide_clock_fan_and_power_controls() {
+    use vgpu_core::rpc_med::{CtrlLocalAction, classify_ctrl_local};
+
+    for cmd in [0x2080_d031u32, 0x2080_a801, 0x2080_c531, 0x2080_e61e] {
+        assert_eq!(
+            classify_ctrl_local(cmd),
+            CtrlLocalAction::BoardSettingNotSupported,
+            "board-wide mutation control 0x{cmd:08x} must be refused locally"
+        );
+    }
+    // Read-only clock offset query stays forwarded.
+    assert_eq!(classify_ctrl_local(0x2080_9030), CtrlLocalAction::Forward);
+}

@@ -1666,16 +1666,19 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         let Some(idx_sml) = idx_big.checked_add(1) else {
             break;
         };
+        let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
+        let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
         if i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
             let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
-            if prev_big != 0 || prev_sml != 0 {
+            let prev_has_server = (prev_big & 6u64) == 2u64
+                || (prev_sml & 6u64) == 2u64
+                || (sl.size == 0 && ((prev_big & 6u64) == 4u64 || (prev_sml & 6u64) == 4u64));
+            if (prev_big != 0 || prev_sml != 0) && ((g_big == 0 && g_sml == 0) || prev_has_server) {
                 i = i.saturating_add(1);
                 continue;
             }
         }
-        let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
-        let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
         if g_big == 0 && g_sml == 0 && pd0_unchanged {
             i = i.saturating_add(1);
             continue;
@@ -2246,12 +2249,14 @@ fn mirror_pd1<F: GmmuFmt, O: VasMirrorOps>(
         }
         let e = scratch.g_pd1.get(i).copied().unwrap_or(0);
         // Preserve GSP-RM server-reserved slot when host already holds a firmware-populated
-        // server PDE (VID_MEM=2 on discrete GPUs, SYS_COH=4 on 0FB GB10) or guest has no PDE.
+        // server PDE (VID_MEM=2 on discrete GPUs; SYS_COH=4 only on 0FB GB10 where sl.size == 0)
+        // or guest has no PDE. On discrete GPUs a SYS_COH PDE in that slot is our own mirrored
+        // PD0 and must keep being walked (#55).
         if i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_h = ops.pt_read_host(node.hdl, i);
-            if prev_h != 0
-                && (e == 0 || (prev_h & 6u64) == 2u64 || (prev_h & 6u64) == 4u64)
-            {
+            let is_server_pde =
+                (prev_h & 6u64) == 2u64 || (sl.size == 0 && (prev_h & 6u64) == 4u64);
+            if prev_h != 0 && (e == 0 || is_server_pde) {
                 i = i.saturating_add(1);
                 continue;
             }
@@ -3931,5 +3936,95 @@ mod tests {
         assert!(r2.ok);
         assert_eq!(ops.pin_calls, 0, "split 2 MiB leaf must not re-pin when PD0 is unchanged");
         assert_eq!(ops.write_calls, 2, "unchanged PD3/PD2/PD1/PD0 must skip redundant host writes");
+    }
+
+    #[test]
+    fn pd1_reserved_slot_re_walks_our_own_sys_coh_mirror_on_discrete_vram_but_preserves_on_0fb() {
+        // Regression for #55: on discrete-VRAM GPUs (sl.size > 0), the firmware server PDE
+        // in PD1[reserved_slot] has aperture VID_MEM (2). A SYS_COH (4) PDE in that slot is
+        // our own mirrored PD0 and MUST keep being walked when the guest updates it.
+        // On 0FB GPUs (sl.size == 0), firmware's server PDE IS SYS_COH (4) and must be preserved.
+        let pd3_pa = 0x10_0000u64;
+        let pd2_pa = 0x11_0000u64;
+        let pd1_pa = 0x12_0000u64;
+        let pd0_pa = 0x13_0000u64;
+        let pt_pa = 0x14_0000u64;
+        let pde_sys = |pa: u64| ((pa >> 12) << 8) | (2u64 << 1); // GA102 SYS_COH PDE: bits[2:1]=2 -> &6 == 4
+
+        let make_backend = |initial_host_pd1_slot0: u64| {
+            let mut b = RecVasBackend {
+                guest_pages: BTreeMap::new(),
+                nodes: BTreeMap::new(),
+                pool: Vec::new(),
+            };
+            let mut pd2 = alloc::vec![0u64; 512];
+            pd2[0] = pde_sys(pd1_pa);
+            let mut pd1 = alloc::vec![0u64; 512];
+            pd1[0] = pde_sys(pd0_pa);
+            let mut pd0 = alloc::vec![0u64; 512];
+            // Small PT pointer in slot 0 (idx 1 = sml)
+            pd0[1] = pde_sys(pt_pa);
+            let mut pt_sml = alloc::vec![0u64; 512];
+            pt_sml[0] = ((0x0020_0000u64 >> 12) << 8) | (2u64 << 1) | 1u64; // valid SYS_COH leaf
+            b.guest_pages.insert((pd2_pa, true), pd2);
+            b.guest_pages.insert((pd1_pa, true), pd1);
+            b.guest_pages.insert((pd0_pa, true), pd0);
+            b.guest_pages.insert((pt_pa, true), pt_sml);
+            // Pre-create PD1 node with reserved_slot = 0 and initial_host_pd1_slot0.
+            let _ = b.pt_acquire(pd1_pa, true, 1, 0);
+            let idx = *b.nodes.get(&(pd1_pa, true, 1)).unwrap();
+            b.pool[idx].reserved_slot = 0;
+            b.pool[idx].host_entries[0] = initial_host_pd1_slot0;
+            b
+        };
+
+        let g_pd3 = [pde_sys(pd2_pa), 0, 0, 0];
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+
+        // 1. Discrete VRAM (sl.size > 0) + SYS_COH (bits[2:1]=2, i.e. &6==4) in reserved_slot:
+        //    must NOT skip; must re-walk and overwrite with freshly mirrored host PD0 DMA.
+        let stale_sys_pde = ((0xDEAD_0000u64 >> 12) << 8) | 4u64;
+        let mut b_disc = make_backend(stale_sys_pde);
+        let sl_disc = VramSlice { base: 0x0200_0000, size: 0x4000_0000 };
+        let r_disc = vas_mirror_pd3_v1(&mut b_disc, sl_disc, pd3_pa, true, &g_pd3, &[], &mut scratch);
+        assert!(r_disc.ok);
+        let idx_disc = *b_disc.nodes.get(&(pd1_pa, true, 1)).unwrap();
+        assert_ne!(
+            b_disc.pool[idx_disc].host_entries[0], stale_sys_pde,
+            "discrete-VRAM PD1 reserved_slot holding our own SYS_COH mirror must be re-walked"
+        );
+        assert!(r_disc.sys_cnt >= 1, "leaf inside PD1[0] must be mirrored");
+
+        // 2. Discrete VRAM (sl.size > 0) + VID_MEM (&6==2) firmware PDE in reserved_slot:
+        //    must still be preserved!
+        let fw_vid_pde = ((0x0010_0000u64 >> 12) << 8) | 2u64;
+        let mut b_vid = make_backend(fw_vid_pde);
+        let r_vid = vas_mirror_pd3_v1(&mut b_vid, sl_disc, pd3_pa, true, &g_pd3, &[], &mut scratch);
+        assert!(r_vid.ok);
+        let idx_vid = *b_vid.nodes.get(&(pd1_pa, true, 1)).unwrap();
+        assert_eq!(
+            b_vid.pool[idx_vid].host_entries[0], fw_vid_pde,
+            "discrete-VRAM PD1 reserved_slot holding firmware VID_MEM PDE must be preserved"
+        );
+
+        // 3. Zero-FB GB10 (sl.size == 0) + SYS_COH (&6==4) firmware PDE in reserved_slot:
+        //    must still be preserved!
+        let mut b_0fb = make_backend(stale_sys_pde);
+        let sl_0fb = VramSlice { base: 0, size: 0 };
+        let r_0fb = vas_mirror_pd3_v1(&mut b_0fb, sl_0fb, pd3_pa, true, &g_pd3, &[], &mut scratch);
+        assert!(r_0fb.ok);
+        let idx_0fb = *b_0fb.nodes.get(&(pd1_pa, true, 1)).unwrap();
+        assert_eq!(
+            b_0fb.pool[idx_0fb].host_entries[0], stale_sys_pde,
+            "0FB PD1 reserved_slot holding firmware SYS_COH PDE must be preserved"
+        );
     }
 }
