@@ -117,7 +117,7 @@ pub fn ce_validate_and_rebuild_gpe_slot(
     if pb_cap_dw == 0u32 || pb_cap_dw > 262_144u32 || pb_cap_dw > CE_SHADOW_MAX_PB_DW {
         return None;
     }
-    if host_dw == 0u32 || host_dw > 65536u32 {
+    if host_dw == 0u32 || host_dw > 262_144u32 || host_dw > pb_cap_dw {
         return None;
     }
     let end_dw = pb_off_dw.checked_add(host_dw)?;
@@ -731,7 +731,13 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     }
 
     // Stage CPU-written sysmem/VA/REMAP->VRAM PT updates for commit AFTER full batch passes.
-    if small_phys_dst
+    // MUST require linear PITCH destination (`(val & (1 << 8)) != 0`) and (for copies) linear
+    // PITCH source (`(val & (1 << 7)) != 0`): never apply a linear CPU pre-copy from or onto
+    // a swizzled block-linear physical surface.
+    let src_is_pitch = (val & (1u32 << 7)) != 0;
+    let dst_is_pitch = (val & (1u32 << 8)) != 0;
+    if dst_is_pitch
+        && small_phys_dst
         && can_pre_copy
         && lc == 1
         && (val & 3u32) != 0
@@ -741,7 +747,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
         let is_src_phys = (val & (1u32 << 12)) != 0;
         let is_mem_scrub = is_gb202_mem_scrub_launch(st.profile_id, val);
 
-        if !is_remap && !is_mem_scrub && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
+        if src_is_pitch && !is_remap && !is_mem_scrub && is_src_phys && (st.regs.src_pm == 1 || st.regs.src_pm == 2) {
             // Use the original guest IOVA captured BEFORE physical SRC relocation
             // overwrote `st.regs.in_hi/in_lo` with the host DMA address (Astra PR #4 R4 #1).
             let g_src_pa = orig_src_gpa;
@@ -753,7 +759,7 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
                 this_pre_copied = true;
                 st.batch_pre_copied = true;
             }
-        } else if !is_remap && !is_mem_scrub && !is_src_phys {
+        } else if src_is_pitch && !is_remap && !is_mem_scrub && !is_src_phys {
             let src_va =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
             if src_va != 0 {
@@ -1319,25 +1325,51 @@ fn ce_handle_one_method<O: CeScanOps>(
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
 
             // Physical SRC validation & relocation (skipped for GB202 fast memory scrub,
-            // which zero-fills OFFSET_OUT without reading OFFSET_IN).
+            // which zero-fills OFFSET_OUT without reading OFFSET_IN). Supports both PITCH
+            // and block-linear physical surfaces (bounded via Verus-verified
+            // `ce_blocklinear_surface_bytes`).
             if (val & (1u32 << 12)) != 0 && !is_gb202_mem_scrub_launch(st.profile_id, val) {
                 let g_pa = ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
-                let pitch_neg = lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
+                let src_is_pitch = (val & (1u32 << 7)) != 0;
+                let pitch_neg = src_is_pitch && lc > 1 && (st.regs.pitch_in & 0x8000_0000u32) != 0;
                 let (Some(hp_idx), Some(lp_idx)) = (*in_hi_p, *in_lo_p) else {
                     return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
                 };
-                if (val & (1u32 << 7)) == 0 || pitch_neg {
+                if pitch_neg {
                     return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
                 }
+                let phys_src_span = if src_is_pitch {
+                    src_span
+                } else {
+                    let (src_cm, _) = remap_comp_multipliers(val, st.regs.remap_comp);
+                    let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
+                    let ox = st.regs.src_origin & 0xffffu32;
+                    let oy = (st.regs.src_origin >> 16) & 0xffffu32;
+                    let Some(sb) = ce_blocklinear_surface_bytes(
+                        st.regs.src_blk_size,
+                        st.regs.src_width,
+                        st.regs.src_height,
+                        st.regs.src_depth,
+                        st.regs.src_layer,
+                        ox,
+                        oy,
+                        st.regs.line_len,
+                        lc_u32,
+                        src_cm,
+                    ) else {
+                        return st.fail(CeFailReason::PhysSrcBlocked, g_pa, u64::from(st.regs.src_blk_size));
+                    };
+                    sb
+                };
                 let h_pa = if st.regs.src_pm == 0 {
-                    ce_plan_phys_vid(st.slice, g_pa, src_span, false, &[], 0)
+                    ce_plan_phys_vid(st.slice, g_pa, phys_src_span, false, &[], 0)
                 } else if st.regs.src_pm == 1 || st.regs.src_pm == 2 {
-                    pin_contiguous_sys(ops, g_pa, src_span)
+                    pin_contiguous_sys(ops, g_pa, phys_src_span)
                 } else {
                     None
                 };
                 let Some(h_pa) = h_pa else {
-                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, src_span);
+                    return st.fail(CeFailReason::PhysSrcBlocked, g_pa, phys_src_span);
                 };
                 let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
                 let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
@@ -1357,24 +1389,50 @@ fn ce_handle_one_method<O: CeScanOps>(
             }
 
             // Physical DST validation & relocation (with Astra C1 inst_base guard).
+            // Supports both PITCH and block-linear physical surfaces; linear host pre-copy
+            // staging is strictly gated on `dst_is_pitch` inside `handle_phys_dst_precopy_and_dirty`.
             if (val & (1u32 << 13)) != 0 {
                 let g_pa = ((u64::from(st.regs.out_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.out_lo);
-                let pitch_neg = lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
+                let dst_is_pitch = (val & (1u32 << 8)) != 0;
+                let pitch_neg = dst_is_pitch && lc > 1 && (st.regs.pitch_out & 0x8000_0000u32) != 0;
                 let (Some(hp_idx), Some(lp_idx)) = (*out_hi_p, *out_lo_p) else {
                     return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
                 };
-                if (val & (1u32 << 8)) == 0 || pitch_neg {
+                if pitch_neg {
                     return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
                 }
+                let phys_dst_span = if dst_is_pitch {
+                    dst_span
+                } else {
+                    let (_, dst_cm) = remap_comp_multipliers(val, st.regs.remap_comp);
+                    let lc_u32 = u32::try_from(lc).unwrap_or(u32::MAX);
+                    let ox = st.regs.dst_origin & 0xffffu32;
+                    let oy = (st.regs.dst_origin >> 16) & 0xffffu32;
+                    let Some(sb) = ce_blocklinear_surface_bytes(
+                        st.regs.dst_blk_size,
+                        st.regs.dst_width,
+                        st.regs.dst_height,
+                        st.regs.dst_depth,
+                        st.regs.dst_layer,
+                        ox,
+                        oy,
+                        st.regs.line_len,
+                        lc_u32,
+                        dst_cm,
+                    ) else {
+                        return st.fail(CeFailReason::PhysDstBlocked, g_pa, u64::from(st.regs.dst_blk_size));
+                    };
+                    sb
+                };
                 let h_pa = if st.regs.dst_pm == 0 {
-                    ce_plan_phys_vid(st.slice, g_pa, dst_span, true, &st.insts, st.inst_cnt)
+                    ce_plan_phys_vid(st.slice, g_pa, phys_dst_span, true, &st.insts, st.inst_cnt)
                 } else if st.regs.dst_pm == 1 || st.regs.dst_pm == 2 {
-                    pin_contiguous_sys(ops, g_pa, dst_span)
+                    pin_contiguous_sys(ops, g_pa, phys_dst_span)
                 } else {
                     None
                 };
                 let Some(h_pa) = h_pa else {
-                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, dst_span);
+                    return st.fail(CeFailReason::PhysDstBlocked, g_pa, phys_dst_span);
                 };
                 let h_hi = u32::try_from((h_pa >> 32) & 0xffff_ffffu64).unwrap_or(0);
                 let h_lo = u32::try_from(h_pa & 0xffff_ffffu64).unwrap_or(0);
@@ -1400,7 +1458,7 @@ fn ce_handle_one_method<O: CeScanOps>(
                         orig_src_gpa,
                         g_pa,
                         h_pa,
-                        dst_span,
+                        phys_dst_span,
                     )
                 {
                     return false;
@@ -2086,7 +2144,7 @@ mod tests {
                 0x1000,
                 1,
                 inc_hdr(4, 0x0300, 1),
-                (1 << 13) | (1 << 8) | 2, // DST_PHYS, SRC_VIRT
+                (1 << 13) | (1 << 8) | (1 << 7) | 2, // DST_PHYS|PITCH, SRC_VIRT|PITCH
             ];
             let res_src = ce_scan_pb_v1(&mut st_src_err, &mut WalkErrOps, &mut pb_src_err);
             assert!(!res_src.ok, "virtual-source walk error must fail-closed");
@@ -2788,6 +2846,109 @@ mod tests {
             let r_ovf = ce_scan_pb_v1(&mut st_ovf, &mut ops, &mut pb_ovf);
             assert!(r_ovf.ok);
             assert!(st_ovf.batch_dirty_full, "overflowing miss_vas must fall back to full PT resync");
+        }
+
+        // 19. Physical block-linear SRC/DST validation & relocation (bounded via
+        //     Verus-verified `ce_blocklinear_surface_bytes`), plus mandatory
+        //     `src_is_pitch && dst_is_pitch` guard on CPU pre-copy staging.
+        {
+            let mut ops19 = MockOps {
+                vram_zero: true,
+                ..Default::default()
+            };
+            ops19.sys_bytes[..8].copy_from_slice(&0x0000_0000_0000_1001u64.to_le_bytes());
+
+            // 19a. Physical SYS pitch SRC -> physical VID block-linear DST inside slice:
+            //      relocates OFFSET_OUT, skips linear CPU pre-copy (`sys_calls == 0`),
+            //      and flags unapplied PT dirty because DST is in PT bloom.
+            {
+                let mut st_ok = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st_ok.is_shadowed = true;
+                let mut pb_ok = [
+                    inc_hdr(4, 0x0260, 2), 1, 0, // SRC=SYS_COH, DST=VID
+                    inc_hdr(4, 0x0400, 8),
+                    0x0000_0000, 0x0000_1000, // SRC guest SYS
+                    0x0000_0000, 0x0010_0000, // DST guest VID
+                    64, 64, 64, 1,
+                    inc_hdr(4, 0x070c, 6), 0x0000_0010, 64, 8, 1, 0, 0, // DST block-linear: 16x1 GOB (height=1), 64x8x1
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 7) | 2u32, // SRC=PHYS|PITCH, DST=PHYS|BLOCKLINEAR
+                ];
+                let res_ok = ce_scan_pb_v1(&mut st_ok, &mut ops19, &mut pb_ok);
+                assert!(res_ok.ok && res_ok.dirty);
+                assert_eq!(ops19.sys_calls, 0, "block-linear DST must NEVER trigger linear CPU pre-copy");
+                assert!(!st_ok.batch_pre_copied);
+                let emitted_out = (u64::from(pb_ok[6]) << 32) | u64::from(pb_ok[7]);
+                assert_eq!(emitted_out, sl.base + 0x0010_0000);
+            }
+
+            // 19b. Physical VID block-linear DST overlapping `inst_base` MUST be rejected.
+            {
+                let mut insts_bl = [0u64; CE_MAX_CHAN_INSTS];
+                insts_bl[0] = 0x0010_0000;
+                let mut st_inst = CeBatchState::new(default_regs(), true, false, sl, insts_bl, 1);
+                st_inst.is_shadowed = true;
+                let mut pb_inst = [
+                    inc_hdr(4, 0x0260, 2), 1, 0,
+                    inc_hdr(4, 0x0400, 8),
+                    0x0000_0000, 0x0000_1000,
+                    0x0000_0000, 0x0010_0000,
+                    64, 64, 64, 1,
+                    inc_hdr(4, 0x070c, 6), 0x0000_0010, 64, 8, 1, 0, 0,
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 7) | 2u32,
+                ];
+                let res_inst = ce_scan_pb_v1(&mut st_inst, &mut ops19, &mut pb_inst);
+                assert!(!res_inst.ok);
+                assert_eq!(st_inst.fail_reason, CeFailReason::PhysDstBlocked);
+            }
+
+            // 19c. Physical VID block-linear DST overflowing past slice end MUST be rejected.
+            {
+                let mut st_ovf = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st_ovf.is_shadowed = true;
+                let mut pb_ovf = [
+                    inc_hdr(4, 0x0260, 2), 1, 0,
+                    inc_hdr(4, 0x0400, 8),
+                    0x0000_0000, 0x0000_1000,
+                    0x0000_0000, 0x1fff_f800, // 2 KiB before slice end (sl.size=0x2000_0000), 64 KiB surface overflows slice!
+                    64, 64, 64, 1,
+                    inc_hdr(4, 0x070c, 6), 0x0000_0010, 1024, 64, 1, 0, 0, // 64 KiB block-linear surface
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 7) | 2u32,
+                ];
+                let res_ovf = ce_scan_pb_v1(&mut st_ovf, &mut ops19, &mut pb_ovf);
+                assert!(!res_ovf.ok);
+                assert_eq!(st_ovf.fail_reason, CeFailReason::PhysDstBlocked);
+            }
+
+            // 19d. Physical VID block-linear SRC -> physical VID pitch DST inside slice succeeds,
+            //      and physical SYS block-linear SRC -> physical VID pitch DST skips linear CPU pre-copy.
+            {
+                let mut st_bl_in = CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+                st_bl_in.is_shadowed = true;
+                let mut pb_bl_in = [
+                    inc_hdr(4, 0x0260, 2), 1, 0, // SRC=SYS_COH, DST=VID
+                    inc_hdr(4, 0x0400, 8),
+                    0x0000_0000, 0x0000_1000,
+                    0x0000_0000, 0x0010_0000,
+                    8, 8, 8, 1,
+                    inc_hdr(4, 0x0728, 6), 0x0000_0010, 64, 8, 1, 0, 0, // SRC block-linear
+                    inc_hdr(4, 0x0300, 1),
+                    (1u32 << 13) | (1u32 << 12) | (1u32 << 8) | 2u32, // SRC=PHYS|BLOCKLINEAR, DST=PHYS|PITCH
+                ];
+                let res_bl_in = ce_scan_pb_v1(&mut st_bl_in, &mut ops19, &mut pb_bl_in);
+                assert!(res_bl_in.ok && res_bl_in.dirty);
+                assert_eq!(ops19.sys_calls, 0, "block-linear SRC must NEVER trigger linear CPU pre-copy");
+            }
+        }
+
+        // 20. Shadow GPE slot builder supports up to 262,144 DW (1 MiB) and rejects > 262,144 DW.
+        {
+            assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 0, 262_144, 100_000).is_some());
+            assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 0, 262_144, 262_144).is_some());
+            assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 0, 262_144, 262_145).is_none());
+            assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 1, 262_144, 262_144).is_none());
         }
     }
 }

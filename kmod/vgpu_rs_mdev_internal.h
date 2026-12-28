@@ -361,6 +361,7 @@ struct vgpu_rs_mdev {
 		u32 guest_token;
 		u32 work_token;
 		bool token_bound;
+		bool token_query_failed;
 		u64 gp_offset;
 		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
 		u32 gp_entries;

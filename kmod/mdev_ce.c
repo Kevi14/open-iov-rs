@@ -1374,7 +1374,7 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		}
 		pb_va = (mdev_is_v3(m) ? batch_pb_ext_base : 0ULL) |
 			((u64)(gpe[1] & 0xffu) << 32) | (u64)(gpe[0] & ~3u);
-		if (dw > 65536u) {
+		if (dw > 262144u) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: dw=%u gpe=[0x%x,0x%x]\n",
 					    m->vm_id, dw, gpe[0], gpe[1]);
 			ok_all = false;
@@ -2146,7 +2146,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					break;
 				}
 				dw = (gpe1 >> 10) & 0x1fffffu;
-				if (dw > 65536u) {
+				if (dw > 262144u) {
 					ok_all = false;
 					break;
 				}
