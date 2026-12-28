@@ -653,7 +653,7 @@ static void mdev_handle_legacy_doorbell(struct vgpu_rs_mdev *m, u32 host_tok)
 					u64 ce_t0 = ktime_get_ns();
 					bool ce_ok;
 					if (ch->ce_dirty_state) {
-						(void)mdev_drain_inflight_ce_pt(m, &leg_rec_claims);
+						(void)mdev_drain_inflight_ce_pt(m, &leg_rec_claims, true);
 						(void)mdev_retire_completed_fences_locked(m);
 						if (leg_rec_claims > 0u)
 							break;

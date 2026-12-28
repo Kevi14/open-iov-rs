@@ -1666,16 +1666,19 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         let Some(idx_sml) = idx_big.checked_add(1) else {
             break;
         };
+        let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
+        let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
         if i32::try_from(i).ok() == Some(node.reserved_slot) {
             let prev_big = ops.pt_read_host(node.hdl, idx_big);
             let prev_sml = ops.pt_read_host(node.hdl, idx_sml);
-            if prev_big != 0 || prev_sml != 0 {
+            let prev_has_server = (prev_big & 6u64) == 2u64
+                || (prev_sml & 6u64) == 2u64
+                || (sl.size == 0 && ((prev_big & 6u64) == 4u64 || (prev_sml & 6u64) == 4u64));
+            if (prev_big != 0 || prev_sml != 0) && ((g_big == 0 && g_sml == 0) || prev_has_server) {
                 i = i.saturating_add(1);
                 continue;
             }
         }
-        let g_big = scratch.g_pd0.get(idx_big).copied().unwrap_or(0);
-        let g_sml = scratch.g_pd0.get(idx_sml).copied().unwrap_or(0);
         if g_big == 0 && g_sml == 0 && pd0_unchanged {
             i = i.saturating_add(1);
             continue;

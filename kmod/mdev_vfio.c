@@ -3024,7 +3024,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 
 		{
 			u32 unmap_rec_claims = 0u;
-			(void)mdev_drain_inflight_ce_pt(m, &unmap_rec_claims);
+			(void)mdev_drain_inflight_ce_pt(m, &unmap_rec_claims, false);
 			if (m->fence_q)
 				(void)mdev_retire_completed_fences_locked(m);
 			mdev_drain_idle_shadow_phys_sys(m);

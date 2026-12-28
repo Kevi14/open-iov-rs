@@ -832,7 +832,8 @@ bool mdev_has_any_shadow_locked(struct vgpu_rs_mdev *m);
 bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 						      struct vgpu_guest_chan *ch,
 						      bool extra_unapplied_pt);
-bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims);
+bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims,
+			       bool allow_unsat_skip);
 void mdev_drain_idle_shadow_phys_sys(struct vgpu_rs_mdev *m);
 bool mdev_retire_completed_fences_locked(struct vgpu_rs_mdev *m);
 void mdev_free_staged_pres(struct list_head *pres);

@@ -679,11 +679,15 @@ fn handle_run_virt_launch<O: CeScanOps>(
         st.precopy_log.mark_barrier();
         match ops.walk_chan_va(dst_va) {
             CeWalkResult::Found(phys_pa, dst_sys) => {
-                if !dst_sys && (ops.test_bloom(phys_pa) & CE_BLOOM_PT) != 0 {
+                let bloom = if dst_sys { 0 } else { ops.test_bloom(phys_pa) };
+                if (bloom & (CE_BLOOM_PT | CE_BLOOM_BAR)) != 0 {
                     st.batch_dirty_full = true;
                     st.batch_sem_valid = false;
                     st.batch_touched_pt = true;
                     st.batch_unapplied_pt = true;
+                    if (bloom & CE_BLOOM_BAR) != 0 {
+                        st.batch_dirty_bar = true;
+                    }
                 } else if st.fence_pending {
                     record_2m_miss_slots(st, dst_va, dst_span, false);
                     st.batch_pre_copied = true;
@@ -1411,7 +1415,8 @@ fn ce_handle_one_method<O: CeScanOps>(
                 }
             }
 
-            if ((val >> 3) & 3u32) != 0 {
+            let sem_type = (val >> 3) & 3u32;
+            if sem_type != 0 {
                 let sva = if st.is_shadowed {
                     let Some(v) = shadow_ce_sem_va_check(st.regs.ce_sem_hi, st.regs.ce_sem_lo) else {
                         return st.fail(
@@ -1429,7 +1434,13 @@ fn ce_handle_one_method<O: CeScanOps>(
                     }
                     v
                 };
-                if sva != 0 {
+                // Only record 32-bit unconditional semaphore payload polling for
+                // ONE_WORD(1) / FOUR_WORD(2) non-reduction, non-64-bit releases.
+                // CONDITIONAL_INTR(3), atomic reductions (bit 19), and 64-bit
+                // releases (bit 27) do not write 32-bit ce_sem_pay unconditionally.
+                let is_simple_32b_rel = (sem_type == 1u32 || sem_type == 2u32)
+                    && (val & ((1u32 << 19) | (1u32 << 27))) == 0u32;
+                if sva != 0 && is_simple_32b_rel {
                     st.batch_sem_va = sva;
                     st.batch_sem_val = st.regs.ce_sem_pay;
                     st.batch_sem_valid = true;

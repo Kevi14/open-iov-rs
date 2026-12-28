@@ -1483,8 +1483,10 @@ fn handle_rm_control<O: RpcMedOps>(
         | CtrlLocalAction::BoardSettingNotSupported => {
             if tx_slice.len() >= 16 {
                 let _ = wr_u32(tx_slice, 12, NV_ERR_NOT_SUPPORTED);
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
+            } else {
+                ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
             }
-            ops.post_reply(RPC_FN_GSP_RM_CONTROL, 0, rpc_seq, tx_slice);
             return;
         }
         CtrlLocalAction::EmulateUvmOk => {
@@ -2442,6 +2444,7 @@ fn handle_rm_control<O: RpcMedOps>(
     }
 
     if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0101 | 0xa06c_0107) && ctrl_ok {
+        ops.ctrl_sync_vas(true);
         ops.ctrl_query_unbound_tokens();
     }
     if cmd == 0xc36f_0108 || cmd == 0xc36f_0301 {
@@ -4444,7 +4447,16 @@ mod tests {
         req[24] = 1; // bEnable = 1
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 1, &req, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, 0);
-        assert_eq!(ops.sync_calls, 1, "0xa06c0101 must sync VAS before forwarding");
+        assert_eq!(ops.sync_calls, 2, "0xa06c0101 must sync VAS both before and after forwarding");
         assert_eq!(ops.tok_queries, 1, "0xa06c0101 must query unbound channel tokens after OK");
+
+        // Short (<16 B) denied board-wide RM control MUST fail closed (outer NV_ERR_NOT_SUPPORTED, never 0).
+        let mut short_req = [0u8; 12];
+        let _ = wr_u32(&mut short_req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut short_req, 4, 0x0080_0001);
+        let _ = wr_u32(&mut short_req, 8, 0x2080_d031); // SET_POWER_LIMIT
+        ops.last_res = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &short_req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_NOT_SUPPORTED, "short denied control must return outer NV_ERR_NOT_SUPPORTED");
     }
 }

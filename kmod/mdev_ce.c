@@ -344,7 +344,8 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 	return need_rec;
 }
 
-bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims)
+bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims,
+			       bool allow_unsat_skip)
 {
 	static u32 wait_to_log = 0;
 	bool any_pending = false;
@@ -358,7 +359,10 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			continue;
 
 		if (ch->shadow) {
-			u32 tries, max_tries = ch->ce_dirty_unsat_acq ? 1u : 2500u;
+			bool skip_wait = allow_unsat_skip &&
+					 ch->ce_dirty_unsat_acq &&
+					 !ch->ce_dirty_unapplied_pt;
+			u32 tries, max_tries = skip_wait ? 1u : 2500u;
 			u64 cseq = 0;
 			for (tries = 0; tries < max_tries; tries++) {
 				cseq = vgpu_ce_shadow_read_completed_seq(ch->shadow);
@@ -374,7 +378,7 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 				else
 					usleep_range(50, 100);
 			}
-			if (!done && !ch->ce_dirty_unsat_acq && wait_to_log < 4u) {
+			if (!done && !skip_wait && wait_to_log < 4u) {
 				pr_info("vgpu_rs[vm%u]: ce_pt shadow wait timeout ho=0x%x cseq=%llu want=%llu\n",
 					m->vm_id, ch->ho, cseq, ch->ce_dirty_seq);
 				wait_to_log++;
@@ -2475,16 +2479,19 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		wait_ci = ci;
 		wait_incarnation = ch->submit.incarnation;
 		/* If a WDDM paging CE batch contains an unsatisfied cross-channel
-		 * SEMAPHORE_ACQUIRE, publish asynchronously rather than stalling the
-		 * guest vCPU inside the doorbell handler — the semaphore producer
-		 * (e.g. a peer GR0 channel) may not have been rung yet (#55). All
-		 * pre-copied PT updates are already mirrored before publication and
-		 * the shadow lease remains retained until trusted HW completion. */
-		wait_trusted = wait_trusted ||
-			       (sum.batch_unsat_acq == 0u &&
-				(sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
+		 * SEMAPHORE_ACQUIRE AND has no unapplied PT writes (all PT updates
+		 * were already pre-copied and mirrored before publication), publish
+		 * asynchronously rather than stalling the guest vCPU inside the
+		 * doorbell handler — the semaphore producer (e.g. peer GR0) may not
+		 * have been rung yet (#55). If unapplied PT writes remain, always
+		 * wait for trusted completion so peer channels never execute against
+		 * stale host PTs. */
 		wait_unapplied_pt = (sum.batch_unapplied_pt != 0u ||
 				     (sum.batch_touched_pt != 0u && !sum.batch_pre_copied));
+		wait_trusted = wait_trusted ||
+			       wait_unapplied_pt ||
+			       (sum.batch_unsat_acq == 0u &&
+				(sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
 
 		if (sum.batch_pre_copied ||
 		    m->mmu_flush_pending ||
