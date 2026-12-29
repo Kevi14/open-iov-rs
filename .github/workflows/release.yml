@@ -92,6 +92,7 @@ jobs:
             kmod/vgpu_rs_mdev_internal.h \
             kmod/vgpu_rs_ce_shadow.h \
             kmod/vgpu_rs_fault_test.h \
+            kmod/vgpu_rs_host_video.h \
             kmod/vgpu_rs_rust.o_shipped \
             "${PKG_DIR}/"
           cp include/vgpu_rs.h "${PKG_DIR}/vgpu_rs.h"
@@ -101,8 +102,9 @@ jobs:
           chmod +x "${PKG_DIR}/scripts/vgpu-rs-ctl.sh" "${PKG_DIR}/scripts/probe-gpu.sh"
           cp LICENSE README.md "${PKG_DIR}/"
 
-          # Verify no fault-injection C source snuck into the production DKMS tarball
+          # Verify no fault-injection or opt-in host-video C source snuck into the production DKMS tarball
           test ! -e "${PKG_DIR}/vgpu_rs_fault_hooks.c"
+          test ! -e "${PKG_DIR}/vgpu_rs_host_video.c"
 
           # Verify EVERY object listed in Kbuild's production vgpu_rs-y has its matching
           # source (.c) or prebuilt object (.o_shipped) inside the DKMS bundle!

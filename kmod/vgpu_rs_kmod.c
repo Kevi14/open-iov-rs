@@ -45,6 +45,7 @@
 #include "mdev_compat.h"
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_fault_test.h"
+#include "vgpu_rs_host_video.h"
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
@@ -3412,6 +3413,7 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
+	vgpu_hv_optin_exit(d);
 	vgpu_rs_mdev_exit(d);
 	run_teardown_if_needed(d);
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
@@ -3540,6 +3542,13 @@ static int __init vgpu_rs_init(void)
 	d->devres_grp = devres_open_group(&d->pdev->dev, NULL, GFP_KERNEL);
 
 	rc = probe_target_gpu(d);
+	if (rc) {
+		cleanup_dev(d);
+		vgpu_rs_mdev_compat_exit();
+		return rc;
+	}
+
+	rc = vgpu_hv_optin_init(d);
 	if (rc) {
 		cleanup_dev(d);
 		vgpu_rs_mdev_compat_exit();

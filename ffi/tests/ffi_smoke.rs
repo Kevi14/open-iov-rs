@@ -1430,3 +1430,57 @@ fn ffi_fbheap_avail_slices_respects_fragmentation_and_quarantine() {
         assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
     }
 }
+
+#[test]
+fn ffi_host_video_optin_isolation_exports() {
+    use vgpu_ffi::{
+        VGPU_HV_BAR0_DIRECT_DISPLAY, VGPU_HV_BAR0_OUT_OF_BOUNDS, VGPU_HV_BAR0_SHADOW_RAM,
+        VGPU_HV_BAR0_TRAPPED_KMMIO, vgpu_host_video_allow_disp_rpc_v1,
+        vgpu_host_video_classify_bar0_page_v1, vgpu_host_video_needs_4k_guard_v1,
+        vgpu_host_video_relocate_fb_v1, vgpu_host_video_validate_vram_v1,
+    };
+
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0061_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_DIRECT_DISPLAY
+    );
+    assert_eq!(vgpu_host_video_needs_4k_guard_v1(0x0061_0000), 1);
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0070_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_SHADOW_RAM
+    );
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0011_0100, 0x0100_0000, 0),
+        VGPU_HV_BAR0_TRAPPED_KMMIO
+    );
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0100_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_OUT_OF_BOUNDS
+    );
+
+    assert_eq!(vgpu_host_video_validate_vram_v1(32 << 20, 512 << 20), 0);
+    assert_eq!(vgpu_host_video_validate_vram_v1(256 << 20, 512 << 20), 256 << 20);
+
+    let mut phys = 0u64;
+    unsafe {
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 0x1000, 0x2000, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 0x1000, 0x2000, &raw mut phys),
+            VGPU_OK
+        );
+        assert_eq!(phys, 0x0600_1000);
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 256 << 20, 0x1000, &raw mut phys),
+            VGPU_ERR_INVAL
+        );
+    }
+
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0x0073), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0xc770), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0x2080), 0);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(1, 0x0073_0101), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(1, 0x2080_1001), 0);
+}
