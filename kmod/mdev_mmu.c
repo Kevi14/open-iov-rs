@@ -1449,20 +1449,29 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			}
 		}
 		if (!pdb_lo && !pdb_hi && ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
-			/* On 0FB channels, GSP-RM writes the mirrored host DMA PDB into our
-			 * host-owned hw_inst_cpu+0x200 during ALLOC/SET_PAGE_DIRECTORY.
-			 * Reverse-map to the guest GPA before caching in ch->guest_pdb so
-			 * VFIO dma_unmap and VAS deduplication always see the guest GPA! */
+			/* On host-owned hw_inst channels (0FB or discrete ADDR_SYSMEM instanceMem),
+			 * GSP-RM writes the mirrored host PDB into our host-owned hw_inst_cpu+0x200
+			 * during ALLOC/SET_PAGE_DIRECTORY. Reverse-map to the guest GPA before
+			 * caching in ch->guest_pdb so VFIO dma_unmap and VAS deduplication always
+			 * see the guest GPA! */
 			u32 hlo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x200u);
 			u32 hhi = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x204u);
 			u64 hpa = ((u64)hhi << 32) | (u64)(hlo & ~0xfffu);
-			if (hpa && (hlo & 3u) >= 2u) {
+			u32 htgt = hlo & 3u;
+			if (hpa && htgt == 0u && !mdev_is_zero_fb(m) &&
+			    hpa >= m->slice.base && hpa < m->slice.base + m->slice.size) {
+				u64 gpa = hpa - m->slice.base;
+				pdb_lo = (u32)(gpa & ~0xfffULL) | (hlo & 0xfffu);
+				pdb_hi = (u32)(gpa >> 32);
+				put_unaligned_le32(pdb_lo, snap_pdb + 0);
+				put_unaligned_le32(pdb_hi, snap_pdb + 4);
+			} else if (hpa && htgt >= 2u) {
 				u64 orig_pa = 0;
 				bool orig_sys = false;
 				u8 root_lvl = mdev_is_v3(m) ? 6u : 3u;
 				if (mdev_pt_reverse_dma(m, hpa, root_lvl, &orig_pa, &orig_sys)) {
 					pdb_lo = (u32)(orig_pa & ~0xfffULL) |
-						 (orig_sys ? (hlo & 3u) : 0u) | (hlo & 0xffcu);
+						 (orig_sys ? htgt : 0u) | (hlo & 0xffcu);
 					pdb_hi = (u32)(orig_pa >> 32);
 				} else {
 					pdb_lo = hlo;

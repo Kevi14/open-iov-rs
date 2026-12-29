@@ -1186,10 +1186,15 @@ fn handle_rm_alloc<O: RpcMedOps>(
                             post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
                             return;
                         }
-                    } else if is_zero_fb && shadow_hdl == 0 && (k == 0 || k == 2) {
-                        // On 0FB unified-sysmem GPUs, channel instanceMem/ramfcMem live in guest
-                        // RAM; always back them with a host-owned coherent DMA copy so the guest
-                        // can NEVER tamper with inst+0x200 (hardware PDB) after mirroring!
+                    } else if shadow_hdl == 0
+                        && (k == 0 || k == 2)
+                        && (is_zero_fb || rd_u32(dp, 16) == Some(1))
+                    {
+                        // Channel instanceMem/ramfcMem in guest RAM (always on 0FB, and
+                        // whenever a discrete GPU guest passes ADDR_SYSMEM): ALWAYS back
+                        // them with a host-owned coherent DMA copy so the guest can NEVER
+                        // tamper with inst+0x200 (hardware PDB) after mirroring and
+                        // mdev_sync_chan_vas always has ch->hw_inst_cpu!
                         let orig_base = rd_u64(dp, 0).unwrap_or(0);
                         let orig_sz = rd_u64(dp, 8).unwrap_or(0);
                         let orig_ap = rd_u32(dp, 16).unwrap_or(0);
