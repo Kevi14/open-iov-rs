@@ -902,7 +902,8 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 		}
 		mutex_unlock(&m->parent->golden_lock);
 	}
-	if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
+	if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY ||
+	    fn_num == RPC_FN_DUP_OBJECT) {
 		bool inject_cancel = (fn_num == RPC_FN_GSP_RM_ALLOC &&
 				      tx_len >= 32u + 132u &&
 				      get_unaligned_le32(tx + 12u) == 0xc56fu &&
@@ -911,7 +912,7 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 							 VGPU_FAULT_PRE_SUBMIT_CANCEL));
 		mutex_lock(&m->pin_lock);
 		if (m->rpc_alloc_inflight) {
-			/* Cancel overlapping unsubmitted ALLOC / ALLOC_MEMORY BEFORE firmware sees its pins. */
+			/* Cancel overlapping unsubmitted ALLOC / ALLOC_MEMORY / DUP_OBJECT BEFORE firmware sees its pins. */
 			if (inject_cancel || m->rpc_alloc_canceled ||
 			    (m->unmap_inval_active &&
 			     mdev_rpc_alloc_overlaps_locked(m, m->unmap_inval_lo, m->unmap_inval_hi))) {
@@ -932,7 +933,8 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 	}
 	rc = vgpu_rs_host_raw_rpc(m->parent, fn_num, tx, tx_len, &res, rsp, rsp_cap, &rlen);
 	if (rc != VGPU_OK) {
-		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY) {
+		if (fn_num == RPC_FN_GSP_RM_ALLOC || fn_num == RPC_FN_ALLOC_MEMORY ||
+		    fn_num == RPC_FN_DUP_OBJECT) {
 			mutex_lock(&m->pin_lock);
 			if (m->rpc_alloc_inflight)
 				m->rpc_alloc_ambiguous_reply = true;
@@ -971,6 +973,18 @@ static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *
 			mutex_lock(&m->pin_lock);
 			if (m->rpc_alloc_inflight)
 				m->rpc_alloc_definitely_rejected = true;
+			mutex_unlock(&m->pin_lock);
+		}
+	} else if (fn_num == RPC_FN_DUP_OBJECT) {
+		if (res != 0u || (rlen >= 28u && get_unaligned_le32(rsp + 24u) != 0u)) {
+			mutex_lock(&m->pin_lock);
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_definitely_rejected = true;
+			mutex_unlock(&m->pin_lock);
+		} else if (rlen < 20u) {
+			mutex_lock(&m->pin_lock);
+			if (m->rpc_alloc_inflight)
+				m->rpc_alloc_ambiguous_reply = true;
 			mutex_unlock(&m->pin_lock);
 		}
 	}
@@ -2725,6 +2739,10 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	struct vgpu_alloc_mem_entry *pending_am = NULL;
 	bool track_alloc_mem = (fn == RPC_FN_ALLOC_MEMORY && payload_len >= 16u &&
 				get_unaligned_le32(payload + 12u) == 0x81u);
+	bool track_dup_mem = false;
+	bool track_dup_tsg = false;
+	u32 dup_tsg_eng_type = 0u;
+	u32 dup_hc = 0, dup_hp = 0, dup_ho = 0, dup_hcs = 0, dup_hos = 0;
 	bool track_free = (fn == RPC_FN_FREE);
 
 	atomic_set(&m->pt_vram_dirty, 1);
@@ -2735,18 +2753,21 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		return;
 	}
 	if (fn == RPC_FN_DUP_OBJECT && payload_len >= 20u) {
-		u32 dup_hcs = get_unaligned_le32(payload + 12u);
-		u32 dup_hos = get_unaligned_le32(payload + 16u);
-		bool dup_blocked = (dup_hos == 0u || dup_hos == dup_hcs);
+		bool dup_blocked;
 		u32 k;
+
+		dup_hc = get_unaligned_le32(payload + 0u);
+		dup_hp = get_unaligned_le32(payload + 4u);
+		dup_ho = get_unaligned_le32(payload + 8u);
+		dup_hcs = get_unaligned_le32(payload + 12u);
+		dup_hos = get_unaligned_le32(payload + 16u);
+		dup_blocked = (dup_hos == 0u || dup_hos == dup_hcs);
 
 		mutex_lock(&m->chan_lock);
 		mutex_lock(&m->pin_lock);
 		if (m->rpc_alloc_untracked)
 			dup_blocked = true;
 		mutex_unlock(&m->pin_lock);
-		if (!dup_blocked && mdev_alloc_mem_find_locked(m, dup_hcs, dup_hos) != NULL)
-			dup_blocked = true;
 		if (!dup_blocked) {
 			u32 host_hos = mdev_remap_handle_in(m, dup_hos);
 			for (k = 0; k < ARRAY_SIZE(m->root_clients); k++) {
@@ -2759,24 +2780,62 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			}
 		}
 		if (!dup_blocked) {
-			for (k = 0; k < m->chan_hi_water; k++) {
-				const struct vgpu_guest_chan *ch = &m->chans[k];
-				if (ch->active && ch->hc == dup_hcs &&
-				    (ch->ho == dup_hos ||
-				     (ch->hp != 0u && ch->hp != ch->h_dev && ch->hp == dup_hos))) {
-					dup_blocked = true;
+			/* Check whether source is a tracked TSG (KEPLER_CHANNEL_GROUP_A):
+			 * Linux nvidia-uvm legitimately duplicates TSG handles across clients
+			 * during cuCtxCreate(). Track the duplicated TSG in m->tsgs[] so its
+			 * engine_type (and CE shadowing enforcement) is preserved. */
+			for (k = 0; k < ARRAY_SIZE(m->tsgs); k++) {
+				if (m->tsgs[k].active && m->tsgs[k].hc == dup_hcs &&
+				    m->tsgs[k].ho == dup_hos) {
+					u32 tk;
+					bool has_slot = false;
+					bool clash = false;
+
+					if (dup_ho == 0u || dup_ho == dup_hc) {
+						dup_blocked = true;
+						break;
+					}
+					for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
+						if (!m->tsgs[tk].active)
+							has_slot = true;
+						else if (m->tsgs[tk].hc == dup_hc &&
+							 m->tsgs[tk].ho == dup_ho)
+							clash = true;
+					}
+					if (!has_slot || clash) {
+						dup_blocked = true;
+					} else {
+						track_dup_tsg = true;
+						dup_tsg_eng_type = m->tsgs[k].eng_type;
+					}
 					break;
 				}
 			}
 		}
 		if (!dup_blocked) {
-			for (k = 0; k < ARRAY_SIZE(m->tsgs); k++) {
-				if (m->tsgs[k].active && m->tsgs[k].hc == dup_hcs &&
-				    m->tsgs[k].ho == dup_hos) {
+			/* Always block DUP_OBJECT of GPFIFO channels (ch->ho) or untracked
+			 * non-TSG channel parents so shadow/inst/token ownership cannot alias. */
+			for (k = 0; k < m->chan_hi_water; k++) {
+				const struct vgpu_guest_chan *ch = &m->chans[k];
+				if (ch->active && ch->hc == dup_hcs &&
+				    (ch->ho == dup_hos ||
+				     (!track_dup_tsg && ch->hp != 0u &&
+				      ch->hp != ch->h_dev && ch->hp == dup_hos))) {
 					dup_blocked = true;
 					break;
 				}
 			}
+		}
+		if (!dup_blocked && mdev_alloc_mem_find_locked(m, dup_hcs, dup_hos) != NULL) {
+			/* Linux nvidia-uvm duplicates pinned SYSMEM ALLOC_MEMORY handles
+			 * across clients during cuCtxCreate(). Require an explicit target
+			 * handle and track the duplicate atomically with inherited pins. */
+			if (dup_ho == 0u || dup_ho == dup_hc ||
+			    m->alloc_mem_count >= VGPU_MDEV_MAX_ALLOC_MEMS ||
+			    mdev_alloc_mem_find_locked(m, dup_hc, dup_ho) != NULL)
+				dup_blocked = true;
+			else
+				track_dup_mem = true;
 		}
 		mutex_unlock(&m->chan_lock);
 		if (dup_blocked) {
@@ -2803,7 +2862,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			}
 		}
 	}
-	if (track_alloc_mem) {
+	if (track_alloc_mem || track_dup_mem) {
 		bool full = false;
 		mutex_lock(&m->chan_lock);
 		if (m->alloc_mem_count >= VGPU_MDEV_MAX_ALLOC_MEMS)
@@ -2819,21 +2878,44 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			return;
 		}
 	}
-	if (fn == RPC_FN_GSP_RM_ALLOC || track_alloc_mem) {
+	if (fn == RPC_FN_GSP_RM_ALLOC || track_alloc_mem || track_dup_mem || track_dup_tsg) {
 		bool reject_ambig = false;
 
+		if (track_dup_mem)
+			mutex_lock(&m->chan_lock);
 		mutex_lock(&m->pin_lock);
 		/* Reject further ALLOCs while one ambiguous transaction exists so its
 		 * object identity (host_hc, hp, ho), tx_id, and pin ranges stay immutable
 		 * until resolved (Astra R9 #10). */
 		if (m->rpc_alloc_untracked) {
 			reject_ambig = true;
+		} else if (track_dup_mem) {
+			/* Re-verify src_am under chan_lock + pin_lock so concurrent dma_unmap
+			 * cannot revoke src_am between the precheck and inflight arming. */
+			struct vgpu_alloc_mem_entry *src_am =
+				mdev_alloc_mem_find_locked(m, dup_hcs, dup_hos);
+			if (!src_am || m->alloc_mem_count >= VGPU_MDEV_MAX_ALLOC_MEMS ||
+			    mdev_alloc_mem_find_locked(m, dup_hc, dup_ho) != NULL) {
+				reject_ambig = true;
+			} else {
+				m->rpc_alloc_pin_cnt = min_t(u32, src_am->pin_cnt,
+							     ARRAY_SIZE(m->rpc_alloc_pin_lo));
+				m->rpc_alloc_pin_ovf = src_am->pin_ovf;
+				m->rpc_alloc_min_gpa = src_am->lo;
+				m->rpc_alloc_max_gpa = src_am->hi;
+				memcpy(m->rpc_alloc_pin_lo, src_am->pin_lo,
+				       sizeof(m->rpc_alloc_pin_lo));
+				memcpy(m->rpc_alloc_pin_hi, src_am->pin_hi,
+				       sizeof(m->rpc_alloc_pin_hi));
+			}
 		} else {
 			m->rpc_alloc_pin_cnt = 0u;
 			m->rpc_alloc_pin_ovf = false;
 			m->rpc_alloc_min_gpa = U64_MAX;
 			m->rpc_alloc_max_gpa = 0ULL;
-			m->rpc_alloc_is_mem = track_alloc_mem;
+		}
+		if (!reject_ambig) {
+			m->rpc_alloc_is_mem = (track_alloc_mem || track_dup_mem);
 			m->rpc_alloc_host_inst_cnt = 0u;
 			m->rpc_alloc_tx_id++;
 			m->rpc_alloc_guest_hc = (payload_len >= 4u) ? get_unaligned_le32(payload + 0u) : 0u;
@@ -2847,6 +2929,8 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			m->rpc_alloc_inflight = true;
 		}
 		mutex_unlock(&m->pin_lock);
+		if (track_dup_mem)
+			mutex_unlock(&m->chan_lock);
 		if (reject_ambig) {
 			kfree(pending_am);
 			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
@@ -2864,7 +2948,44 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		mutex_unlock(&m->pin_lock);
 		wake_up_all(&m->alloc_wq);
 	}
-	if (track_alloc_mem) {
+	if (track_dup_tsg) {
+		bool commit_tsg = false;
+
+		mutex_lock(&m->chan_lock);
+		mutex_lock(&m->pin_lock);
+		if (m->rpc_alloc_submitted && !m->rpc_alloc_definitely_rejected &&
+		    !m->rpc_alloc_ambiguous_reply) {
+			commit_tsg = true;
+			m->rpc_alloc_committed = true;
+		} else if (m->rpc_alloc_submitted && !m->rpc_alloc_definitely_rejected &&
+			   m->rpc_alloc_ambiguous_reply) {
+			m->rpc_alloc_untracked = true;
+		}
+		if (!track_dup_mem) {
+			m->rpc_alloc_is_mem = false;
+			m->rpc_alloc_inflight = false;
+			m->rpc_alloc_submitted = false;
+			m->rpc_alloc_ambiguous_reply = false;
+		}
+		mutex_unlock(&m->pin_lock);
+		if (commit_tsg) {
+			u32 tk;
+			for (tk = 0; tk < ARRAY_SIZE(m->tsgs); tk++) {
+				if (!m->tsgs[tk].active) {
+					m->tsgs[tk].hc = dup_hc;
+					m->tsgs[tk].hp = dup_hp;
+					m->tsgs[tk].ho = dup_ho;
+					m->tsgs[tk].eng_type = dup_tsg_eng_type;
+					m->tsgs[tk].active = true;
+					break;
+				}
+			}
+		}
+		mutex_unlock(&m->chan_lock);
+		if (!track_dup_mem)
+			wake_up_all(&m->alloc_wq);
+	}
+	if (track_alloc_mem || track_dup_mem) {
 		bool commit_am = false;
 		u32 am_hc = 0, am_hp = 0, am_ho = 0, am_host_hc = 0;
 		u64 am_lo = 0, am_hi = 0;
