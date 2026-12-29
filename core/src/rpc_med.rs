@@ -260,6 +260,9 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
                     && hcls != 0x0000u32
                     && hcls != 0x0080u32
                     && hcls != 0xa06cu32
+                    && hcls != 0xc56fu32
+                    && hcls != 0xc46fu32
+                    && hcls != 0xc36fu32
                     && hcls != 0x0005u32
                     && hcls != 0x0078u32
                     && hcls != 0x0079u32
