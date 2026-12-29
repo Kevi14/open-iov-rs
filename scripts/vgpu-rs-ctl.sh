@@ -314,12 +314,13 @@ cmd_build() {
         kver="$(uname -r)"
         if [[ -n "${KDIR:-}" ]]; then
             local krel_file="${KDIR}/include/config/kernel.release"
-            if [[ -r "${krel_file}" ]]; then
-                kver="$(tr -d '\n\r ' < "${krel_file}")"
-            fi
+            [[ -r "${krel_file}" ]] || die "KDIR='${KDIR}' does not contain readable include/config/kernel.release."
+            kver="$(tr -d '\n\r ' < "${krel_file}")"
         fi
         info "Detected DKMS source tree (${ROOT_DIR}); rebuilding ${pkg_name}/${pkg_ver} for kernel ${kver} via dkms..."
-        if ! dkms status -m "${pkg_name}" -v "${pkg_ver}" 2>/dev/null | grep -Fq "${pkg_ver}"; then
+        local status_out
+        status_out="$(dkms status -m "${pkg_name}" -v "${pkg_ver}" 2>/dev/null || true)"
+        if [[ "${status_out}" != *"${pkg_ver}"* ]]; then
             dkms add -m "${pkg_name}" -v "${pkg_ver}"
         fi
         dkms build -m "${pkg_name}" -v "${pkg_ver}" -k "${kver}"
