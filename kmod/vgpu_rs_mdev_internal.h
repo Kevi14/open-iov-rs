@@ -422,7 +422,9 @@ struct vgpu_rs_mdev {
 		u64 ce_dirty_seq;
 		u64 ce_dirty_overlay_seq; /* exact overlay owner_seq bound to ce_dirty_state (Astra R6 #8) */
 		bool ce_dirty_unapplied_pt;
-		bool ce_dirty_unsat_acq; /* in-flight shadow CE batch waits on cross-channel SEMAPHORE_ACQUIRE */
+		bool ce_dirty_unsat_acq;
+		u64 ce_unsat_sva;
+		u32 ce_unsat_want; /* in-flight shadow CE batch waits on cross-channel SEMAPHORE_ACQUIRE */
 		u64 pending_submit_seq;
 		bool pending_submit_canceled; /* set by dma_unmap; owner retains lock until rollback (Astra R4 #10) */
 		bool rescan_requested; /* latched if a second doorbell arrives during pending_submit_seq (Astra PR4 R2 #9) */

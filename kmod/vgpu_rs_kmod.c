@@ -946,10 +946,16 @@ static void free_boot_staging(struct vgpu_rs_dev *d)
 
 	if (d->flush_sysmem_va) {
 		if (d->bar0_lo) {
-			kmod_mmio_write32(d, 0x00100c10u, 0u);
-			if (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI)
-				kmod_mmio_write32(d, 0x00100c40u, 0u);
-			(void)kmod_mmio_read32(d, 0x00100c10u);
+			if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
+				kmod_mmio_write32(d, 0x008a1d58u, 0u);
+				kmod_mmio_write32(d, 0x008a1d5cu, 0u);
+				(void)kmod_mmio_read32(d, 0x008a1d58u);
+			} else {
+				kmod_mmio_write32(d, 0x00100c10u, 0u);
+				if (d->chip.profile_id != VGPU_PROFILE_TU102_RTX2080TI)
+					kmod_mmio_write32(d, 0x00100c40u, 0u);
+				(void)kmod_mmio_read32(d, 0x00100c10u);
+			}
 		}
 		dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
 				  d->flush_sysmem_va, d->flush_sysmem_dma);
@@ -2113,6 +2119,32 @@ static int run_m3_1_gb202_boot(struct vgpu_rs_dev *d,
 	pr_info("vgpu_rs: GB202 preboot SCI timer + fn72 (%zu B, pcfgm=0x92000) + fn73 (%zu B) queued\n",
 		sys_info_len, reg_len);
 
+	/* 4b. Allocate & program Blackwell 52-bit NV_PFB_FBHUB0_PCIE_FLUSH_SYSMEM_ADDR
+	 * (LO=0x8a1d58 [31:8], HI=0x8a1d5c [51:32]) BEFORE FSP-COT boot so NISO
+	 * sysmembar flushes never DMAR-fault at IOVA 0 under translated IOMMUs
+	 * (e.g. Linux 7.5+ Intel VT-d DMA-FQ / AMD-Vi without iommu=pt). */
+	if (!d->flush_sysmem_va) {
+		d->flush_sysmem_va = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+							&d->flush_sysmem_dma, GFP_KERNEL);
+		if (!d->flush_sysmem_va) {
+			rc = -ENOMEM;
+			goto out_tmp;
+		}
+		if (((u64)d->flush_sysmem_dma & 0xffULL) != 0ULL ||
+		    ((u64)d->flush_sysmem_dma >> 52) != 0ULL) {
+			dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
+					  d->flush_sysmem_va, d->flush_sysmem_dma);
+			d->flush_sysmem_va = NULL;
+			d->flush_sysmem_dma = 0;
+			rc = -ERANGE;
+			goto out_tmp;
+		}
+		memset(d->flush_sysmem_va, 0, PAGE_SIZE);
+		kmod_mmio_write32(d, 0x008a1d5cu, (u32)(((u64)d->flush_sysmem_dma >> 32) & 0x000fffffu));
+		kmod_mmio_write32(d, 0x008a1d58u, (u32)((u64)d->flush_sysmem_dma & 0xffffff00u));
+		(void)kmod_mmio_read32(d, 0x008a1d58u);
+	}
+
 	/* 5. Stage 3d: FSP Chain-of-Trust -> GSP-FMC boot!
 	 * Linux OpenRM sets PDB_PROP_KFSP_DISABLE_FRTS_SYSMEM = NV_TRUE (vidmem FRTS only). */
 	d->gsp_booted = true;
@@ -2522,6 +2554,25 @@ static int run_m3_1_tu102_boot(struct vgpu_rs_dev *d,
 		if (!d->flush_sysmem_va) {
 			rc = -ENOMEM;
 			goto out_tmp;
+		}
+		/* TU10x NV_PFB_NISO_FLUSH_SYSMEM_ADDR (0x100c10) is 40-bit (>> 8).
+		 * Fall back to GFP_DMA32 instead of truncating a >40-bit DMA address. */
+		if (((u64)d->flush_sysmem_dma >> 40) != 0ULL) {
+			dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
+					  d->flush_sysmem_va, d->flush_sysmem_dma);
+			d->flush_sysmem_va = dma_alloc_coherent(&d->pdev->dev, PAGE_SIZE,
+								&d->flush_sysmem_dma,
+								GFP_KERNEL | GFP_DMA32);
+			if (!d->flush_sysmem_va || ((u64)d->flush_sysmem_dma >> 40) != 0ULL) {
+				if (d->flush_sysmem_va) {
+					dma_free_coherent(&d->pdev->dev, PAGE_SIZE,
+							  d->flush_sysmem_va, d->flush_sysmem_dma);
+					d->flush_sysmem_va = NULL;
+					d->flush_sysmem_dma = 0;
+				}
+				rc = -ERANGE;
+				goto out_tmp;
+			}
 		}
 		memset(d->flush_sysmem_va, 0, PAGE_SIZE);
 		kmod_mmio_write32(d, 0x00100c10u, (u32)((u64)d->flush_sysmem_dma >> 8));

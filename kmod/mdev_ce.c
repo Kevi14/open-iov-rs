@@ -336,6 +336,8 @@ bool mdev_consume_completed_dirty_owner_locked(struct vgpu_rs_mdev *m,
 	ch->ce_dirty_overlay_seq = 0ULL;
 	ch->ce_dirty_unapplied_pt = false;
 	ch->ce_dirty_unsat_acq = false;
+	ch->ce_unsat_sva = 0ULL;
+	ch->ce_unsat_want = 0u;
 	ch->ce_dirty_state = 0u;
 	ch->ce_sem_valid = false;
 	ch->ce_dirty_bar = false;
@@ -359,9 +361,31 @@ bool mdev_drain_inflight_ce_pt(struct vgpu_rs_mdev *m, u32 *out_reconcile_claims
 			continue;
 
 		if (ch->shadow) {
-			bool skip_wait = allow_unsat_skip &&
-					 ch->ce_dirty_unsat_acq &&
-					 !ch->ce_dirty_unapplied_pt;
+			/* When an in-flight dirty shadow CE batch is blocked on an unsatisfied
+			 * cross-channel SEMAPHORE_ACQUIRE (e.g. WDDM 3.2 paging CE waiting for a
+			 * peer GR0 fence), allow_unsat_skip=true (peer doorbell VAS sync) checks
+			 * whether the blocking semaphore is still unsatisfied:
+			 * - Still unsatisfied: single non-blocking completion check, leaving
+			 *   any_pending=true (pt_vram_dirty=1) so the peer producer never stalls.
+			 * - Already satisfied (with unapplied PT writes): clear ce_dirty_unsat_acq
+			 *   and wait up to 2500 tries so peer consumers never see stale host PTs.
+			 * Safety-critical drains (dma_unmap / teardown, allow_unsat_skip=false)
+			 * always wait the full 2500 tries. */
+			bool skip_wait = allow_unsat_skip && ch->ce_dirty_unsat_acq;
+			if (skip_wait && ch->ce_dirty_unapplied_pt && ch->ce_unsat_sva != 0ULL) {
+				u64 spa = 0ULL;
+				bool ssys = false;
+				u32 sv = 0u;
+
+				if (!mdev_chan_gmmu_walk(m, ch, ch->ce_unsat_sva, &spa, &ssys) &&
+				    !mdev_guest_mem_rw(m, spa, ssys, &sv, 4, false) &&
+				    (s32)(sv - ch->ce_unsat_want) >= 0) {
+					ch->ce_dirty_unsat_acq = false;
+					ch->ce_unsat_sva = 0ULL;
+					ch->ce_unsat_want = 0u;
+					skip_wait = false;
+				}
+			}
 			u32 tries, max_tries = skip_wait ? 1u : 2500u;
 			u64 cseq = 0;
 			for (tries = 0; tries < max_tries; tries++) {
@@ -1839,6 +1863,10 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_ce_shadow_chan *sc = ch ? ch->shadow : NULL;
+	bool want_dirty = (sum->batch_touched_pt || sum->batch_did_phys);
+	bool merge_unsat_dirty = want_dirty && ch && ch->ce_dirty_state != 0u &&
+				 ch->ce_dirty_unsat_acq &&
+				 (!io_overlay_seq || *io_overlay_seq == 0ULL);
 	u32 hw_put = 0;
 
 	lockdep_assert_held(&m->chan_lock);
@@ -1848,7 +1876,7 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	    (m->rel_fsm && vgpu_release_state(m->rel_fsm) != VGPU_REL_STATE_ACTIVE) ||
 	    m->mmu_flush_pending ||
 	    m->ce_reconcile_pending != 0u ||
-	    ((sum->batch_touched_pt || sum->batch_did_phys) && ch->ce_dirty_state != 0u) ||
+	    (want_dirty && ch->ce_dirty_state != 0u && !merge_unsat_dirty) ||
 	    ch->submit.lifecycle != VGPU_CHAN_LC_ACTIVE ||
 	    ch->submit.incarnation != tk->incarnation ||
 	    tk->seq <= ch->submit.last_committed_seq ||
@@ -1875,15 +1903,31 @@ static bool mdev_shadow_commit_and_ring_locked(struct vgpu_rs_mdev *m,
 	 * host_sem_* registers before its first guest method (Astra PR4 R5 #1). */
 	ch->shadow_sem_restore_pending = true;
 	sc->staged_valid = false;
-	if (sum->batch_touched_pt || sum->batch_did_phys) {
+	if (want_dirty) {
+		bool this_unapp = (sum->batch_unapplied_pt != 0u ||
+				   (sum->batch_touched_pt != 0u && !sum->batch_pre_copied));
 		ch->ce_dirty_put = guest_gp_put;
 		ch->ce_dirty_seq = tk->seq;
-		ch->ce_dirty_overlay_seq = io_overlay_seq ? *io_overlay_seq : 0ULL;
-		if (io_overlay_seq)
-			*io_overlay_seq = 0ULL;
-		ch->ce_dirty_unapplied_pt = (sum->batch_unapplied_pt != 0u ||
-					     (sum->batch_touched_pt != 0u && !sum->batch_pre_copied));
-		ch->ce_dirty_unsat_acq = (sum->batch_unsat_acq != 0u);
+		if (merge_unsat_dirty) {
+			/* Preserve the earlier dirty owner's ce_dirty_overlay_seq untouched
+			 * until hardware completes the strictly monotonic tail tk->seq,
+			 * guaranteeing all merged FIFO batches finish before overlay detach
+			 * and VAS reconciliation (#55, preserving Astra PR4 R2 #6). */
+			ch->ce_dirty_unapplied_pt = true;
+			ch->ce_dirty_unsat_acq = true;
+			if (ch->ce_unsat_sva == 0ULL && sum->batch_unsat_acq != 0u && sum->unsat_sva != 0ULL) {
+				ch->ce_unsat_sva = sum->unsat_sva;
+				ch->ce_unsat_want = sum->unsat_want;
+			}
+		} else {
+			ch->ce_dirty_overlay_seq = io_overlay_seq ? *io_overlay_seq : 0ULL;
+			if (io_overlay_seq)
+				*io_overlay_seq = 0ULL;
+			ch->ce_dirty_unapplied_pt = this_unapp;
+			ch->ce_dirty_unsat_acq = (sum->batch_unsat_acq != 0u);
+			ch->ce_unsat_sva = (sum->batch_unsat_acq != 0u) ? sum->unsat_sva : 0ULL;
+			ch->ce_unsat_want = (sum->batch_unsat_acq != 0u) ? sum->unsat_want : 0u;
+		}
 		ch->ce_dirty_state = 1u;
 		if (sum->batch_touched_pt)
 			atomic_set(&m->pt_vram_dirty, 1);
@@ -2398,23 +2442,37 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		}
 
 		/* Serialize dirty submissions: never overwrite an active dirty owner's
-		 * ce_dirty_seq / ce_dirty_overlay_seq (Astra PR #4 Round-2 #6). */
+		 * ce_dirty_seq / ce_dirty_overlay_seq (Astra PR #4 Round-2 #6).
+		 * Exception (#55): when the active dirty owner is blocked on an unsatisfied
+		 * cross-channel SEMAPHORE_ACQUIRE (WDDM 3.2 async paging pipelining), spinning
+		 * inside BAR0 doorbell write holds QEMU's BQL and starves the peer GR0 doorbell
+		 * that would satisfy the semaphore. Merge the follow-up dirty batch into the
+		 * FIFO owner instead, discarding any new pre-copy overlay so the original
+		 * owner's overlay stays intact until the merged tail sequence completes. */
+		bool merged_behind_unsat = false;
 		if ((sum.batch_touched_pt || sum.batch_did_phys) && ch->ce_dirty_state != 0u) {
-			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
-			mdev_free_staged_pres(&staged_pres);
-			if (retry >= 3999u) {
-				(void)vgpu_chan_submit_quarantine(&ch->submit);
-				if (m->rel_fsm)
-					(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
-				m->teardown_quarantined = true;
+			if (ch->ce_dirty_unsat_acq) {
+				mdev_free_staged_pres(&staged_pres);
+				sum.batch_pre_copied = 0u;
+				sum.batch_unapplied_pt = 1u;
+				merged_behind_unsat = true;
+			} else {
+				(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
+				mdev_free_staged_pres(&staged_pres);
+				if (retry >= 3999u) {
+					(void)vgpu_chan_submit_quarantine(&ch->submit);
+					if (m->rel_fsm)
+						(void)vgpu_release_step(m->rel_fsm, VGPU_REL_OP_QUARANTINE, 0u);
+					m->teardown_quarantined = true;
+					mutex_unlock(&m->chan_lock);
+					pr_err("vgpu_rs[vm%u]: shadow CE dirty owner seq=%llu did not retire — quarantining\n",
+					       m->vm_id, ch->ce_dirty_seq);
+					return;
+				}
 				mutex_unlock(&m->chan_lock);
-				pr_err("vgpu_rs[vm%u]: shadow CE dirty owner seq=%llu did not retire — quarantining\n",
-				       m->vm_id, ch->ce_dirty_seq);
-				return;
+				usleep_range(200, 500);
+				continue;
 			}
-			mutex_unlock(&m->chan_lock);
-			usleep_range(200, 500);
-			continue;
 		}
 
 		/* Allocate strictly monotonic sequence & build 9-dword host completion PB
@@ -2502,19 +2560,18 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		wait_ci = ci;
 		wait_incarnation = ch->submit.incarnation;
 		/* If a WDDM paging CE batch contains an unsatisfied cross-channel
-		 * SEMAPHORE_ACQUIRE AND has no unapplied PT writes (all PT updates
-		 * were already pre-copied and mirrored before publication), publish
-		 * asynchronously rather than stalling the guest vCPU inside the
-		 * doorbell handler — the semaphore producer (e.g. peer GR0) may not
-		 * have been rung yet (#55). If unapplied PT writes remain, always
-		 * wait for trusted completion so peer channels never execute against
-		 * stale host PTs. */
+		 * SEMAPHORE_ACQUIRE (or merges behind an in-flight unsat_acq owner),
+		 * publish asynchronously rather than stalling the guest vCPU inside
+		 * the BAR0 doorbell handler (which holds QEMU's BQL and would deadlock
+		 * the peer GR0 producer doorbell, #55). Hardware cannot write any
+		 * unapplied PT until the semaphore is released, and pt_vram_dirty +
+		 * ce_dirty_unapplied_pt stay armed until trusted completion retires
+		 * the sequence and reconciles the mirrored VAS. */
 		wait_unapplied_pt = (sum.batch_unapplied_pt != 0u ||
 				     (sum.batch_touched_pt != 0u && !sum.batch_pre_copied));
 		wait_trusted = wait_trusted ||
-			       wait_unapplied_pt ||
-			       (sum.batch_unsat_acq == 0u &&
-				(sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
+			       (sum.batch_unsat_acq == 0u && !merged_behind_unsat &&
+				(wait_unapplied_pt || sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u));
 
 		if (sum.batch_pre_copied ||
 		    m->mmu_flush_pending ||
@@ -2627,6 +2684,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				if (committed) {
 					pch->pending_submit_seq = 0ULL;
 					pch->pending_submit_canceled = false;
+					if (!pch->ce_dirty_unsat_acq && sum.batch_unsat_acq == 0u &&
+					    (wait_unapplied_pt || sum.batch_touched_pt != 0u || sum.batch_did_phys != 0u))
+						wait_trusted = true;
 				} else if (owns) {
 					(void)vgpu_ce_shadow_abort_unpublished_v1(pch->shadow->ring);
 					pch->shadow->staged_valid = false;

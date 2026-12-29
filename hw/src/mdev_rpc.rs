@@ -836,6 +836,16 @@ fn handle_rm_alloc<O: RpcMedOps>(
         return;
     };
 
+    if hcls == 0xcbcbu32 {
+        // NV_SCHEDULER (0xcbcb) is the Windows WDDM HAGS hardware scheduler object.
+        // Mediated vGPUs share host GSP-RM scheduling; returning NV_ERR_NOT_SUPPORTED
+        // lets unmodified Windows 11 WDDM 3.2 guests fall back cleanly to standard WDDM.
+        if tx_slice.len() >= 20 {
+            let _ = wr_u32(tx_slice, 16, NV_ERR_NOT_SUPPORTED);
+        }
+        ops.post_reply(RPC_FN_GSP_RM_ALLOC, NV_ERR_NOT_SUPPORTED, rpc_seq, tx_slice);
+        return;
+    }
     let Some(kind) = profile_classify_alloc_kind(Some(cfg.profile), hcls) else {
         post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
         return;
@@ -2443,6 +2453,42 @@ fn handle_rm_control<O: RpcMedOps>(
         }
     }
 
+    if cmd == 0x0080_0292 && ctrl_ok && rsp_slice.len() >= ctrl_hdr.saturating_add(4) {
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: strip NV_SCHEDULER (0xcbcb / HAGS)
+        // so Windows 11 WDDM 3.2 guests do not advertise hardware-accelerated GPU
+        // scheduling against mediated host GSP-RM.
+        if let Some(raw_cnt) = rd_u32(rsp_slice, ctrl_hdr) {
+            let list_off = ctrl_hdr.saturating_add(4);
+            let max_fit = rsp_slice.len().saturating_sub(list_off) / 4usize;
+            let count = usize::try_from(raw_cnt).unwrap_or(max_fit).min(max_fit);
+            let mut out_idx: usize = 0;
+            let mut in_idx: usize = 0;
+            while in_idx < count {
+                let off = list_off.saturating_add(in_idx.saturating_mul(4));
+                if let Some(cls_id) = rd_u32(rsp_slice, off) {
+                    if cls_id != 0xcbcbu32 {
+                        if out_idx != in_idx {
+                            let dst_off = list_off.saturating_add(out_idx.saturating_mul(4));
+                            let _ = wr_u32(rsp_slice, dst_off, cls_id);
+                        }
+                        out_idx = out_idx.saturating_add(1);
+                    }
+                }
+                in_idx = in_idx.saturating_add(1);
+            }
+            if out_idx < count {
+                let mut z = out_idx;
+                while z < count {
+                    let z_off = list_off.saturating_add(z.saturating_mul(4));
+                    let _ = wr_u32(rsp_slice, z_off, 0u32);
+                    z = z.saturating_add(1);
+                }
+                if let Ok(new_cnt) = u32::try_from(out_idx) {
+                    let _ = wr_u32(rsp_slice, ctrl_hdr, new_cnt);
+                }
+            }
+        }
+    }
     if matches!(cmd, 0xa06f_0103 | 0xa06f_0104 | 0xa06c_0101 | 0xa06c_0107) && ctrl_ok {
         ops.ctrl_sync_vas(true);
         ops.ctrl_query_unbound_tokens();
@@ -4458,5 +4504,36 @@ mod tests {
         ops.last_res = 0;
         mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 2, &short_req, &mut tx, &mut rsp);
         assert_eq!(ops.last_res, NV_ERR_NOT_SUPPORTED, "short denied control must return outer NV_ERR_NOT_SUPPORTED");
+
+        // NV_SCHEDULER (0xcbcb / Windows HAGS) alloc MUST be denied locally with NV_ERR_NOT_SUPPORTED.
+        let mut hags_alloc = [0u8; 32];
+        let _ = wr_u32(&mut hags_alloc, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut hags_alloc, 4, 0x0080_0001);
+        let _ = wr_u32(&mut hags_alloc, 8, 0x00aa_0001);
+        let _ = wr_u32(&mut hags_alloc, 12, 0xcbcb);
+        ops.last_res = 0;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 3, &hags_alloc, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_NOT_SUPPORTED, "0xcbcb HAGS alloc must return NV_ERR_NOT_SUPPORTED");
+
+        // NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2 (0x0080_0292) MUST strip 0xcbcb and compact classList.
+        let mut cl_req = [0u8; 44];
+        let _ = wr_u32(&mut cl_req, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut cl_req, 4, 0x0080_0001);
+        let _ = wr_u32(&mut cl_req, 8, 0x0080_0292);
+        let _ = wr_u32(&mut cl_req, 16, 20);
+        let _ = wr_u32(&mut cl_req, 24, 4); // numClasses = 4
+        let _ = wr_u32(&mut cl_req, 28, 0xc797);
+        let _ = wr_u32(&mut cl_req, 32, 0xcbcb); // HAGS — must be stripped
+        let _ = wr_u32(&mut cl_req, 36, 0xc7b5);
+        let _ = wr_u32(&mut cl_req, 40, 0xcbcb); // duplicate HAGS — must also be stripped
+        ops.last_res = 99;
+        rsp.fill(0);
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 4, &cl_req, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(rd_u32(&rsp, 24), Some(2), "numClasses must shrink from 4 to 2");
+        assert_eq!(rd_u32(&rsp, 28), Some(0xc797));
+        assert_eq!(rd_u32(&rsp, 32), Some(0xc7b5));
+        assert_eq!(rd_u32(&rsp, 36), Some(0));
+        assert_eq!(rd_u32(&rsp, 40), Some(0));
     }
 }
