@@ -305,11 +305,26 @@ cmd_build() {
         if [[ "${mode}" == "rust" ]]; then
             die "DKMS package installs prebuilt vgpu_rs_rust.o_shipped; '--rust-only' requires a full git checkout."
         fi
-        local kdir="${KDIR:-/lib/modules/$(uname -r)/build}"
-        info "Detected DKMS source tree (${ROOT_DIR}); building vgpu_rs.ko via Kbuild..."
-        make -C "${kdir}" M="${ROOT_DIR}" KCFLAGS="-I${ROOT_DIR} -I${ROOT_DIR}/include" modules
-        [[ -f "${ROOT_DIR}/vgpu_rs.ko" ]] || die "Build succeeded but ${ROOT_DIR}/vgpu_rs.ko is missing."
-        info "Built ${ROOT_DIR}/vgpu_rs.ko (or run 'dkms autoinstall' to install into /lib/modules)"
+        require_root
+        command -v dkms >/dev/null 2>&1 || die "dkms not found in PATH; install dkms to build from ${ROOT_DIR}."
+        local pkg_name pkg_ver kver
+        pkg_name="$(sed -nE 's/^PACKAGE_NAME="([^"]+)"/\1/p' "${ROOT_DIR}/dkms.conf" | head -n 1)"
+        pkg_ver="$(sed -nE 's/^PACKAGE_VERSION="([^"]+)"/\1/p' "${ROOT_DIR}/dkms.conf" | head -n 1)"
+        [[ -n "${pkg_name}" && -n "${pkg_ver}" ]] || die "Could not parse PACKAGE_NAME/PACKAGE_VERSION from ${ROOT_DIR}/dkms.conf."
+        kver="$(uname -r)"
+        if [[ -n "${KDIR:-}" ]]; then
+            local krel_file="${KDIR}/include/config/kernel.release"
+            if [[ -r "${krel_file}" ]]; then
+                kver="$(tr -d '\n\r ' < "${krel_file}")"
+            fi
+        fi
+        info "Detected DKMS source tree (${ROOT_DIR}); rebuilding ${pkg_name}/${pkg_ver} for kernel ${kver} via dkms..."
+        if ! dkms status -m "${pkg_name}" -v "${pkg_ver}" 2>/dev/null | grep -Fq "${pkg_ver}"; then
+            dkms add -m "${pkg_name}" -v "${pkg_ver}"
+        fi
+        dkms build -m "${pkg_name}" -v "${pkg_ver}" -k "${kver}"
+        dkms install -m "${pkg_name}" -v "${pkg_ver}" -k "${kver}" --force
+        info "Installed ${pkg_name}/${pkg_ver} for kernel ${kver} via dkms."
         return 0
     fi
 
