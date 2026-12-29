@@ -70,6 +70,10 @@ MODULE_PARM_DESC(ce_scrub, "Use host physical Copy Engine MEMSET for VRAM scrubb
 MODULE_PARM_DESC(gb10_clk_boost, "Boost GB20B SoC GPC/SYS/UPROC/NVD clocks & ICC bandwidth to Fmax on claim (default 1)");
 MODULE_PARM_DESC(rebar_bar1, "Resize PF BAR1 via native PCIe ReBAR (8 GiB -> 4 GiB fallback) for 24x256 MiB EPT BAR1 (default 1)");
 
+static bool aspm_disable = true;
+module_param(aspm_disable, bool, 0444);
+MODULE_PARM_DESC(aspm_disable, "Disable PCIe ASPM L0s/L1 on claimed discrete GPU to eliminate BAR0/PRAMIN wake latency (default 1)");
+
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
@@ -1098,7 +1102,20 @@ int vgpu_rs_phys_vram_rw(struct vgpu_rs_dev *d, u64 phys_fb_off,
 		}
 
 		while (remain > 0) {
-			if (remain >= 8 && (win_off & 7u) == 0) {
+			if (!write && remain >= 32 && (win_off & 7u) == 0) {
+				u64 v0 = readq(d->pramin_wc + win_off + 0u);
+				u64 v1 = readq(d->pramin_wc + win_off + 8u);
+				u64 v2 = readq(d->pramin_wc + win_off + 16u);
+				u64 v3 = readq(d->pramin_wc + win_off + 24u);
+
+				put_unaligned_le64(v0, p + done + 0u);
+				put_unaligned_le64(v1, p + done + 8u);
+				put_unaligned_le64(v2, p + done + 16u);
+				put_unaligned_le64(v3, p + done + 24u);
+				done += 32;
+				win_off += 32;
+				remain -= 32;
+			} else if (remain >= 8 && (win_off & 7u) == 0) {
 				if (write) {
 					u64 v = get_unaligned_le64(p + done);
 					writeq(v, d->pramin_wc + win_off);
@@ -3165,6 +3182,10 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 			return rc;
 		d->dev_enabled = true;
 	}
+#ifdef CONFIG_PCIEASPM
+	if (aspm_disable && d->chip.memory_model != VGPU_MEM_MODEL_UNIFIED_0FB)
+		pci_disable_link_state(d->pdev, PCIE_LINK_STATE_L0S | PCIE_LINK_STATE_L1);
+#endif
 
 	rc = pci_request_region(d->pdev, 0, "vgpu_rs_bar0");
 	if (rc)

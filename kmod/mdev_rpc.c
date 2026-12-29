@@ -611,7 +611,8 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 	size_t rsp_len = 0;
 	int rc;
 
-	if (!ch || !ch->active || (ch->token_bound && !force_requery))
+	if (!ch || !ch->active || (ch->token_bound && !force_requery) ||
+	    (!force_requery && ch->token_query_failed))
 		return;
 
 	memset(req, 0, sizeof(req));
@@ -707,6 +708,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
 			ch->token_bound = true;
+			ch->token_query_failed = false;
 			mdev_patch_work_tok_notif_locked(m, ch);
 		} else {
 			pr_warn("vgpu_rs[vm%u]: TokenMap insert FAILED ho=0x%x guest=0x%x host=0x%x rc=%d\n",
@@ -717,6 +719,7 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 		   !ch->token_bound && ch->is_phys_ce &&
 		   ch->ho == 0x2u && (ch->flags & 0x200000u)) {
 		/* GA102/AD102 kernel RM boot physical-CE channel (ho=0x2) fallback: CE runlist 0x10000 + VM bank.
+		 * Evaluate BEFORE the 0x40 negative-cache branch because GSP-RM returns 0x40 on early boot channels.
 		 * On TU102 (async LCE runlists 8..10) and GB202, leave unbound until the first doorbell so the
 		 * hardware-selected runlist is bound & locked via vgpu_profile_engine_runlist_v1. */
 		u32 guest_chid = (((ch->flags >> 12) & 0x1ffu) * 8u) + ((ch->flags >> 8) & 7u);
@@ -732,8 +735,15 @@ static void mdev_query_and_bind_token_force(struct vgpu_rs_mdev *m,
 			ch->guest_token = guest_tok;
 			ch->work_token = host_tok;
 			ch->token_bound = true;
+			ch->token_query_failed = false;
 			mdev_patch_work_tok_notif_locked(m, ch);
 		}
+	} else if (rc == VGPU_OK && rpc_res == 0u && rsp_len >= 16u &&
+		   get_unaligned_le32(rsp + 12) == 0x40u) {
+		/* NV_ERR_INVALID_OBJECT_HANDLE (0x40): channel handle is not queryable
+		 * yet; suppress repeated polling on doorbell misses until channel/TSG
+		 * schedule or engine-object allocation triggers an explicit force retry. */
+		ch->token_query_failed = true;
 	}
 }
 
@@ -743,16 +753,22 @@ static void mdev_query_and_bind_token(struct vgpu_rs_mdev *m, struct vgpu_guest_
 	mdev_query_and_bind_token_force(m, ch, host_hc, false);
 }
 
-void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m)
+void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry)
 {
 	bool is_v3 = mdev_is_v3(m);
 	u32 k;
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		u32 rl = is_v3 ? ((m->chans[k].work_token >> 16) & 0x7fu)
 			       : (m->chans[k].work_token >> 16);
-		if (m->chans[k].active && (!m->chans[k].token_bound || rl == 0u)) {
+		if (!m->chans[k].active)
+			continue;
+		if (force_retry)
+			m->chans[k].token_query_failed = false;
+		if ((!m->chans[k].token_bound && (force_retry || !m->chans[k].token_query_failed)) ||
+		    (m->chans[k].token_bound && rl == 0u)) {
 			u32 hhc = mdev_remap_handle_in(m, m->chans[k].hc);
-			mdev_query_and_bind_token_force(m, &m->chans[k], hhc, true);
+			mdev_query_and_bind_token_force(m, &m->chans[k], hhc,
+							force_retry || m->chans[k].token_bound);
 		}
 	}
 }
@@ -2149,7 +2165,7 @@ static void mdev_rpc_query_unbound_cb(void *vctx)
 	struct vgpu_rs_mdev *m = vctx;
 
 	mutex_lock(&m->chan_lock);
-	mdev_query_all_unbound_tokens(m);
+	mdev_query_all_unbound_tokens(m, true);
 	mutex_unlock(&m->chan_lock);
 }
 
@@ -2230,6 +2246,7 @@ static uint32_t mdev_rpc_bind_work_tok_cb(void *vctx, uint32_t hc, uint32_t ho,
 				ch->guest_token = guest_tok;
 				ch->work_token = host_tok;
 				ch->token_bound = true;
+				ch->token_query_failed = false;
 				mdev_patch_work_tok_notif_locked(m, ch);
 				bound = true;
 			}

@@ -459,7 +459,7 @@ static int mdev_bind_doorbell_token(struct vgpu_rs_mdev *m, u32 guest_tok, u32 *
 	int tlk_rc;
 
 	mutex_lock(&m->chan_lock);
-	mdev_query_all_unbound_tokens(m);
+	mdev_query_all_unbound_tokens(m, false);
 	if (tok_shape_ok) {
 		u32 ci;
 

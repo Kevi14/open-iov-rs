@@ -361,6 +361,7 @@ struct vgpu_rs_mdev {
 		u32 guest_token;
 		u32 work_token;
 		bool token_bound;
+		bool token_query_failed;
 		u64 gp_offset;
 		u64 gp_pb_ext_base; /* Hopper/Blackwell 57-bit PB upper VA bits [56:40] */
 		u32 gp_entries;
@@ -892,7 +893,7 @@ struct vgpu_golden_buf {
 };
 extern struct vgpu_golden_buf g_golden_bufs[3];
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
-void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m);
+void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry);
 int vgpu_rs_gsp_thread(void *data);
 
 /* Defined in mdev_bar.c */
