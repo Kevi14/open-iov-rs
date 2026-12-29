@@ -55,7 +55,9 @@ case "$AUDIO_MODE" in
 esac
 
 WIN_DIR="/tmp/vgpu-rs-vm/win"
-mkdir -p "$WIN_DIR/unattend"
+umask 077
+mkdir -p -m 700 "$WIN_DIR" "$WIN_DIR/unattend"
+chmod 700 "$WIN_DIR" "$WIN_DIR/unattend"
 cd "$WIN_DIR"
 
 if [[ -n "${WIN_ADMIN_PASS:-}" ]]; then
@@ -64,10 +66,8 @@ else
   ADMIN_PASS="$(python3 -c 'import secrets; print("Vg1!" + secrets.token_urlsafe(18))')"
 fi
 ADMIN_PASS_XML="$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$ADMIN_PASS")"
-(
-  umask 077
-  printf '%s\n' "$ADMIN_PASS" > "$WIN_DIR/admin_password.txt"
-)
+rm -f "$WIN_DIR/admin_password.txt" "$WIN_DIR/unattend/autounattend.xml" "$WIN_DIR/unattend.iso"
+printf '%s\n' "$ADMIN_PASS" > "$WIN_DIR/admin_password.txt"
 chmod 600 "$WIN_DIR/admin_password.txt"
 
 # 1. Create autounattend.xml for UEFI GPT install of Windows Server 2022 Standard Desktop Experience (index 2)
@@ -199,7 +199,9 @@ try {
 Stop-Transcript
 PS1
 
+chmod 600 "$WIN_DIR/unattend/autounattend.xml" "$WIN_DIR/unattend/bootstrap.ps1"
 genisoimage -quiet -J -r -V UNATTEND -o "$WIN_DIR/unattend.iso" "$WIN_DIR/unattend"
+chmod 600 "$WIN_DIR/unattend.iso"
 rm -f "$WIN_DIR/win2022.qcow2" "$WIN_DIR/OVMF_VARS.fd" "$WIN_DIR/win.pid" "$WIN_DIR/mon.sock"
 qemu-img create -f qcow2 "$WIN_DIR/win2022.qcow2" 40G
 cp /usr/share/pve-edk2-firmware/OVMF_VARS_4M.fd "$WIN_DIR/OVMF_VARS.fd"

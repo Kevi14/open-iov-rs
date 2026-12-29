@@ -72,11 +72,12 @@ jobs:
             tmp="$(mktemp -d)"
             trap 'rm -rf "$tmp"' EXIT
             objdump -d kmod/vgpu_rs_rust.o_shipped > "$tmp/dis.s"
-            if awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ {
+            awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ {
                 sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, "");
                 sub(/[0-9a-f]+[[:space:]]+<[^>]*>/, "");
                 sub(/<[^>]*>/, ""); sub(/\/\/.*/, ""); print
-              }' "$tmp/dis.s" | grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b'; then
+              }' "$tmp/dis.s" > "$tmp/clean.s"
+            if grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b' "$tmp/clean.s"; then
               echo "ERROR: forbidden ARM64 x18 or FP/SIMD instruction in kmod/vgpu_rs_rust.o_shipped!" >&2
               exit 1
             fi
