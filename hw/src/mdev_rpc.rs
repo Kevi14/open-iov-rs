@@ -2279,7 +2279,53 @@ fn handle_rm_control<O: RpcMedOps>(
         ops.ctrl_sync_vas(true);
     }
 
-    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, tx_slice, rsp)
+    // R620+ (621.47) guest -> R570 (570.144) host GSP-RM control size translation:
+    // - 0x0080_0292 GET_CLASSLIST_V2:          804 <-> 404 B (200 vs 100 class entries)
+    // - 0x0080_1306 FB_GET_COMPBIT_STORE_INFO:  88 <->  80 B (trailing 8 B zero-padded)
+    // - 0x0080_1f02 NVJPG_GET_CAPS_V2:          16 <->  12 B ({caps[8..9], pad, u32 instanceId})
+    let mut r620_guest_psz: usize = 0;
+    let mut r620_host_psz: usize = 0;
+    let mut r620_nvjpg_inst: u32 = 0;
+    if cfg.profile != SupportedProfile::Gb10DgxSpark && ctrl_hdr == 24 {
+        let g_psz = usize::try_from(rd_u32(tx_slice, 16).unwrap_or(0)).unwrap_or(0);
+        let pair: Option<(usize, usize)> = match (cmd, g_psz) {
+            (0x0080_0292, 804) => Some((804, 404)),
+            (0x0080_1306, 88) => Some((88, 80)),
+            (0x0080_1f02, 16) => Some((16, 12)),
+            _ => None,
+        };
+        if let Some((gp, hp)) = pair {
+            let need_guest = ctrl_hdr.saturating_add(gp);
+            let need_host = ctrl_hdr.saturating_add(hp);
+            if tx_slice.len() >= need_guest && rsp.len() >= need_guest && need_host <= need_guest {
+                if cmd == 0x0080_1f02 {
+                    r620_nvjpg_inst = rd_u32(tx_slice, ctrl_hdr.saturating_add(12)).unwrap_or(0);
+                    if let Some(caps) = tx_slice.get_mut(ctrl_hdr..ctrl_hdr.saturating_add(8)) {
+                        caps.fill(0);
+                    }
+                    let _ = wr_u32(tx_slice, ctrl_hdr.saturating_add(8), r620_nvjpg_inst);
+                }
+                if let Ok(hp_u32) = u32::try_from(hp) {
+                    let _ = wr_u32(tx_slice, 16, hp_u32);
+                    r620_guest_psz = gp;
+                    r620_host_psz = hp;
+                }
+            }
+        }
+    }
+
+    let send_slice: &[u8] = if r620_host_psz != 0 {
+        let slen = ctrl_hdr.saturating_add(r620_host_psz);
+        let Some(s) = tx_slice.get(..slen) else {
+            ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
+            return;
+        };
+        s
+    } else {
+        tx_slice
+    };
+
+    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, send_slice, rsp)
     else {
         if cmd == 0x2080_012b {
             ops.ctrl_golden_promote_abort(true);
@@ -2290,7 +2336,48 @@ fn handle_rm_control<O: RpcMedOps>(
         ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
         return;
     };
-    let rsp_len = rsp_len_raw.min(rsp.len());
+    let mut rsp_len = rsp_len_raw.min(rsp.len());
+    if r620_guest_psz != 0 {
+        let need_host = ctrl_hdr.saturating_add(r620_host_psz);
+        let need_guest = ctrl_hdr.saturating_add(r620_guest_psz);
+        if rsp.len() >= need_guest {
+            if rsp_len >= need_host {
+                if cmd == 0x0080_1f02 {
+                    let inst_id = rd_u32(rsp, ctrl_hdr.saturating_add(8)).unwrap_or(r620_nvjpg_inst);
+                    let _ = wr_u32(rsp, ctrl_hdr.saturating_add(8), 0);
+                    let _ = wr_u32(rsp, ctrl_hdr.saturating_add(12), inst_id);
+                } else {
+                    if cmd == 0x0080_0292 {
+                        let max_host_cls = u32::try_from(r620_host_psz.saturating_sub(4) / 4usize)
+                            .unwrap_or(0);
+                        if let Some(raw_cnt) = rd_u32(rsp, ctrl_hdr)
+                            && raw_cnt > max_host_cls
+                        {
+                            let _ = wr_u32(rsp, ctrl_hdr, max_host_cls);
+                        }
+                    }
+                    if let Some(tail) = rsp.get_mut(need_host..need_guest) {
+                        tail.fill(0);
+                    }
+                }
+                if let Ok(gp_u32) = u32::try_from(r620_guest_psz) {
+                    let _ = wr_u32(rsp, 16, gp_u32);
+                }
+                rsp_len = need_guest;
+            } else if rsp_len >= ctrl_hdr {
+                if let Some(tail) = rsp.get_mut(rsp_len..need_guest) {
+                    tail.fill(0);
+                }
+                if cmd == 0x0080_1f02 {
+                    let _ = wr_u32(rsp, ctrl_hdr.saturating_add(12), r620_nvjpg_inst);
+                }
+                if let Ok(gp_u32) = u32::try_from(r620_guest_psz) {
+                    let _ = wr_u32(rsp, 16, gp_u32);
+                }
+                rsp_len = need_guest;
+            }
+        }
+    }
     let Some(rsp_slice) = rsp.get_mut(..rsp_len) else {
         ops.post_reply(RPC_FN_GSP_RM_CONTROL, NV_ERR_GENERIC, rpc_seq, req);
         return;
@@ -4535,5 +4622,161 @@ mod tests {
         assert_eq!(rd_u32(&rsp, 32), Some(0xc7b5));
         assert_eq!(rd_u32(&rsp, 36), Some(0));
         assert_eq!(rd_u32(&rsp, 40), Some(0));
+
+        // R620+ (621.47) -> R570 host control size translation:
+        // 1) GET_CLASSLIST_V2 (0x0080_0292): 804 <-> 404 B + 0xcbcb HAGS stripping
+        {
+            struct R620Ops {
+                seen_tx_len: usize,
+                seen_tx_psz: u32,
+                seen_nvjpg_inst: u32,
+                short_err_mode: bool,
+                posted_len: usize,
+                last_res: u32,
+            }
+            impl RpcMedOps for R620Ops {
+                fn post_reply(&mut self, _: u32, res: u32, _: u32, payload: &[u8]) {
+                    self.last_res = res;
+                    self.posted_len = payload.len();
+                }
+                fn host_raw_rpc(&mut self, _: u32, tx_in: &[u8], rsp_out: &mut [u8]) -> Option<(u32, usize)> {
+                    self.seen_tx_len = tx_in.len();
+                    self.seen_tx_psz = rd_u32(tx_in, 16).unwrap_or(0);
+                    if self.short_err_mode {
+                        let n = 24usize.min(tx_in.len()).min(rsp_out.len());
+                        if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
+                            copy_bytes(d, s);
+                        }
+                        let _ = wr_u32(rsp_out, 12, NV_ERR_NOT_SUPPORTED);
+                        return Some((NV_ERR_NOT_SUPPORTED, n));
+                    }
+                    let n = tx_in.len().min(rsp_out.len());
+                    if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
+                        copy_bytes(d, s);
+                    }
+                    if n >= 16 {
+                        let _ = wr_u32(rsp_out, 12, 0);
+                    }
+                    let cmd_in = rd_u32(tx_in, 8).unwrap_or(0);
+                    if cmd_in == 0x0080_0292 {
+                        let _ = wr_u32(rsp_out, 24, 3);
+                        let _ = wr_u32(rsp_out, 28, 0xc997);
+                        let _ = wr_u32(rsp_out, 32, 0xcbcb);
+                        let _ = wr_u32(rsp_out, 36, 0xc9b5);
+                    } else if cmd_in == 0x0080_1306 {
+                        let _ = wr_u32(rsp_out, 24, 0x1234_5678);
+                        let _ = wr_u32(rsp_out, 100, 0xfeed_face);
+                    } else if cmd_in == 0x0080_1f02 {
+                        self.seen_nvjpg_inst = rd_u32(tx_in, 32).unwrap_or(0);
+                        if let Some(d) = rsp_out.get_mut(24..32) {
+                            copy_bytes(d, &[1, 2, 3, 4, 5, 6, 7, 8]);
+                        }
+                        let _ = wr_u32(rsp_out, 32, self.seen_nvjpg_inst);
+                    }
+                    Some((0, n))
+                }
+                fn copy_static_info_snapshot(&mut self, _: &mut [u8]) -> Option<usize> { None }
+                fn remap_handle_in(&mut self, h: u32) -> Option<u32> { Some(h) }
+                fn is_internal_handle(&mut self, _: u32) -> bool { false }
+                fn pin_gpa(&mut self, g: u64) -> Option<u64> { Some(g) }
+                fn pin_contig_or_dma(&mut self, g: u64, _: u64) -> Option<u64> { Some(g) }
+                fn snapshot_insts(&mut self, _: &mut [u64]) -> usize { 0 }
+                fn on_update_bar_pde(&mut self, _: u32, _: u64, _: u64) {}
+                fn on_unload_guest(&mut self) -> bool { true }
+                fn alloc_root_has_slot(&mut self) -> bool { true }
+                fn alloc_root_commit(&mut self, _: u32, _: u32, _: u32) -> bool { true }
+                fn alloc_chan_has_slot(&mut self) -> bool { true }
+                fn alloc_chan_commit(&mut self, _: &ChanAllocCommit) {}
+                fn alloc_tsg_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn alloc_engine_pre(&mut self, _: u32, _: u32, _: u32, _: u32) -> EnginePreAction { EnginePreAction::Forward }
+                fn alloc_engine_post(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn ctrl_singleton_acquire(&mut self, _: u32) -> SingletonClaim { SingletonClaim::Claimed }
+                fn ctrl_singleton_finish(&mut self, _: u32, _: bool, _: u32) {}
+                fn ctrl_vas_copy_reserved_pdes(&mut self, _: u64, _: &mut [VasReserveLevel]) -> bool { false }
+                fn ctrl_golden_promote_try(&mut self, _: u32, _: &[PromoteEntryMeta]) -> GoldenPromoteAction { GoldenPromoteAction::ProceedForward }
+                fn ctrl_golden_promote_record(&mut self, _: u16, _: bool, _: u64, _: u64, _: u64) -> Option<u64> { None }
+                fn ctrl_golden_promote_abort(&mut self, _: bool) {}
+                fn ctrl_sync_vas(&mut self, _: bool) {}
+                fn ctrl_query_unbound_tokens(&mut self) {}
+                fn ctrl_bind_work_token(&mut self, _: u32, _: u32, t: u32) -> Option<u32> { Some(t) }
+                fn free_check_emul_golden(&mut self, _: u32, _: u32) -> bool { false }
+                fn free_commit(&mut self, _: u32, _: u32, _: u32, _: u32) {}
+                fn set_pd_prepare_and_mirror(&mut self, _: u32, _: u32, _: u64, _: bool) -> Option<(i32, u64)> { None }
+                fn set_pd_commit(&mut self, _: i32, _: u32, _: u32, _: u32, _: u64, _: bool, _: u64) {}
+                fn unset_pd_commit(&mut self, _: u32, _: u32) {}
+            }
+
+            let mut rops = R620Ops {
+                seen_tx_len: 0,
+                seen_tx_psz: 0,
+                seen_nvjpg_inst: 0,
+                short_err_mode: false,
+                posted_len: 0,
+                last_res: 99,
+            };
+            let mut tx_big = [0u8; 900];
+            let mut rsp_big = [0xaau8; 900];
+            let mut req_cl = [0u8; 828];
+            let _ = wr_u32(&mut req_cl, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut req_cl, 4, 0x0080_0001);
+            let _ = wr_u32(&mut req_cl, 8, 0x0080_0292);
+            let _ = wr_u32(&mut req_cl, 16, 804);
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 10, &req_cl, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, 0);
+            assert_eq!(rops.seen_tx_len, 428);
+            assert_eq!(rops.seen_tx_psz, 404);
+            assert_eq!(rops.posted_len, 828);
+            assert_eq!(rd_u32(&rsp_big, 16), Some(804));
+            assert_eq!(rd_u32(&rsp_big, 24), Some(2), "0xcbcb must be stripped from expanded R620 classlist");
+            assert_eq!(rd_u32(&rsp_big, 28), Some(0xc997));
+            assert_eq!(rd_u32(&rsp_big, 32), Some(0xc9b5));
+            assert!(rsp_big[428..828].iter().all(|&b| b == 0), "expanded classlist tail must be zeroed");
+
+            // 2) FB_GET_COMPBIT_STORE_INFO (0x0080_1306): 88 <-> 80 B
+            rsp_big.fill(0xbb);
+            let mut req_cb = [0u8; 112];
+            let _ = wr_u32(&mut req_cb, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut req_cb, 4, 0x0080_0001);
+            let _ = wr_u32(&mut req_cb, 8, 0x0080_1306);
+            let _ = wr_u32(&mut req_cb, 16, 88);
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 11, &req_cb, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, 0);
+            assert_eq!(rops.seen_tx_len, 104);
+            assert_eq!(rops.seen_tx_psz, 80);
+            assert_eq!(rops.posted_len, 112);
+            assert_eq!(rd_u32(&rsp_big, 16), Some(88));
+            assert_eq!(rd_u32(&rsp_big, 24), Some(0x1234_5678));
+            assert_eq!(rd_u32(&rsp_big, 100), Some(0xfeed_face));
+            assert!(rsp_big[104..112].iter().all(|&b| b == 0), "compbit tail must be zeroed");
+
+            // 3) NVJPG_GET_CAPS_V2 (0x0080_1f02): 16 <-> 12 B with instanceId relocation
+            rsp_big.fill(0xcc);
+            let mut req_jpg = [0u8; 40];
+            let _ = wr_u32(&mut req_jpg, 0, 0xc1d0_0001);
+            let _ = wr_u32(&mut req_jpg, 4, 0x0080_0001);
+            let _ = wr_u32(&mut req_jpg, 8, 0x0080_1f02);
+            let _ = wr_u32(&mut req_jpg, 16, 16);
+            let _ = wr_u32(&mut req_jpg, 36, 7); // R620 instanceId at +12
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 12, &req_jpg, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, 0);
+            assert_eq!(rops.seen_tx_len, 36);
+            assert_eq!(rops.seen_tx_psz, 12);
+            assert_eq!(rops.seen_nvjpg_inst, 7, "instanceId must be relocated to +8 for R570 host");
+            assert_eq!(rops.posted_len, 40);
+            assert_eq!(rd_u32(&rsp_big, 16), Some(16));
+            assert_eq!(&rsp_big[24..32], &[1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(rd_u32(&rsp_big, 32), Some(0), "pad bytes at +8..+12 must be zeroed");
+            assert_eq!(rd_u32(&rsp_big, 36), Some(7), "instanceId must be restored to +12 for R620 guest");
+
+            // 4) Short header-only error reply must still restore paramsSize, zero tail, and restore instanceId
+            rops.short_err_mode = true;
+            rsp_big.fill(0xdd);
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 13, &req_jpg, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, NV_ERR_NOT_SUPPORTED);
+            assert_eq!(rops.posted_len, 40);
+            assert_eq!(rd_u32(&rsp_big, 16), Some(16));
+            assert!(rsp_big[24..36].iter().all(|&b| b == 0), "short error body must be zeroed with no stale leak");
+            assert_eq!(rd_u32(&rsp_big, 36), Some(7), "instanceId must be restored on short error reply");
+        }
     }
 }
