@@ -17,5 +17,10 @@ ifeq ($(PCI_RESIZE_4ARG),1)
 ccflags-y += -DVGPU_PCI_RESIZE_4ARG=1
 endif
 
+DRIVER_SUPPORT_OVERRIDE := $(shell grep -qw 'support_driver_override' $(srctree)/include/linux/device/driver.h 2>/dev/null && echo 1 || echo 0)
+ifeq ($(DRIVER_SUPPORT_OVERRIDE),1)
+ccflags-y += -DVGPU_HAVE_DRIVER_SUPPORT_OVERRIDE=1
+endif
+
 $(obj)/vgpu_rs_rust.o: $(src)/vgpu_rs_rust.o_shipped FORCE
 	$(call if_changed,copy)
