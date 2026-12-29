@@ -59,9 +59,23 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
   - `open-iov-rs` v0.8 reflects the physical RTX 3090 board's real PCI Subsystem Vendor/Device ID into the mediated device (instead of pinning Gigabyte `1458:4044`).
   - Fresh Windows installations match the host board's real `SUBSYS_*` entry in `nv_dispi.inf` automatically (verified on ASUS Turbo RTX 3090 `1043:87d5`).
   - **Existing pre-v0.8 Windows VMs** on non-Gigabyte RTX 3090 boards will enumerate a new PnP device instance (`PCI\VEN_10DE&DEV_2204&SUBSYS_<REAL_BOARD>`) on first boot after upgrading. Set `EnableGpuFirmware=1` (DWORD) on the new Display Class key before re-enabling the NVIDIA `572.83` driver so `nvlddmkm.sys` does not fall back to legacy non-GSP mode (`0x00820434`).
-- **Windows 11 26H2 (`Build 26300`, WDDM 3.2, `#55`):**
-  - Windows Server 2022 (`20348`, WDDM 3.0) + `572.83` is fully verified (CUDA, D3D11, WebGL2, concurrent Linux, 0 Event 4101, 0 MMU faults).
-  - On Windows 11 26H2 (`26300`, WDDM 3.2), `v0.8` resolves the shadow-CE mid-batch unsatisfied-`SEMAPHORE_ACQUIRE` circular deadlock (`ho=0xff04000a` `ce_pt shadow wait timeout`) and discrete-VRAM PD1 reserved-slot mirroring. A remaining WDDM 3.2 GR0 channel-scheduling hang (`CHRAM[3]=0x010a`) during `DxgkDdiStartDevice` is actively tracked in [#55](https://github.com/luke/open-iov-rs/issues/55).
+- **Windows 11 26H2 (`Build 26300`, WDDM 3.2, `#55`) — VERIFIED LIVE PASS (`v0.8.0-alpha.2`):**
+  - Both Windows Server 2022 (`20348`, WDDM 3.0) and **Windows 11 26H2 (`26300`, WDDM 3.2)** are verified live with WHQL `572.83` on RTX 3090 (`pci-4g`).
+  - **Root causes resolved in `v0.8.0-alpha.2`:**
+    1. **WDDM 3.2 async paging CE pipelining (`#70`):** Eliminated the 22.67s QEMU BQL AB-BA deadlock (`22,673 ms -> 25.4 ms`) and shadow-CE mid-batch unsatisfied-`SEMAPHORE_ACQUIRE` circular deadlock (`ho=0xff04000a`), plus stripped HAGS `NV_SCHEDULER` (`0xcbcb`) from `0x0080_0292` and allocs.
+    2. **Disable HAGS (`HwSchMode=1`) before driver start:** Windows 11 24H2/26H2 `DxgKrnl` enables HAGS by default, which causes `CM_PROB_FAILED_POST_START` (Code 43) during `DxgkDdiStartDevice`. Setting `HwSchMode=1` (DWORD) + `EnableGpuFirmware=1` (DWORD) and rebooting once before installing/starting `572.83` brings up the GPU cleanly:
+       ```powershell
+       # Run as Administrator in Windows 11 guest, then reboot BEFORE installing 572.83:
+       New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name HwSchMode -Value 1 -PropertyType DWord -Force
+       New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Force | Out-Null
+       New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Name EnableGpuFirmware -Value 1 -PropertyType DWord -Force
+       ```
+       *(Also set `EnableGpuFirmware=1` on the adapter's Display Class key under `HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00xx` if upgrading an existing VM; keep Memory Integrity / HVCI disabled.)*
+  - **Verified Live Windows 11 26H2 Output (`pve-bmc-102`, RTX 3090 `0000:01:00.0`, `pci-4g`, `ich9-intel-hda` + `hda-duplex`):**
+    - `nvidia-smi`: `NVIDIA GeForce RTX 3090, 572.83, 4096 MiB, 0x87D51043` (`Status: OK`, `CM_PROB_NONE`)
+    - Media devices: `NVIDIA Virtual Audio Device (Wave Extensible) (WDM)` + `High Definition Audio Device` (`Status: OK`, `CM_PROB_NONE`)
+    - CUDA + Pinned Host + 64 MiB DMA + D3D11: `cuMemAllocHost128M=15ms`, `dma64M=OK` (bit-exact `0xCAFEBABE`), `d3d11_hr=0x0 fl=0xB000` (`D3D_FEATURE_LEVEL_11_0`)
+    - Stability & isolation: `Event4101=0` (zero TDRs), `TOTAL_MMU_FAULTS=0`, `shadow stalls=0`, `db p50=512us`, `289 ms` physical teardown VRAM scrub.
 
 ---
 
