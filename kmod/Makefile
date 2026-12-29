@@ -297,17 +297,17 @@ elf-audit:
 		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_fault_|fault_test|fault_inject' >&2; \
 		exit 1; \
 	fi
-	@if readelf -sW vgpu_rs.ko | grep -Eiq 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn'; then \
+	@if readelf -sW vgpu_rs.ko | grep -Eiq 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn|lookup_address|msi_create_parent_irq_domain'; then \
 		echo "ELF AUDIT FAIL: opt-in host-video symbol/hook found in default production vgpu_rs.ko!" >&2; \
-		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn' >&2; \
+		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn|lookup_address|msi_create_parent_irq_domain' >&2; \
 		exit 1; \
 	fi
-	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb'; then \
+	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb|host_video_autoprobe'; then \
 		echo "ELF AUDIT FAIL: fault or host-video parameter/modinfo found in production vgpu_rs.ko!" >&2; \
-		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb' >&2; \
+		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb|host_video_autoprobe' >&2; \
 		exit 1; \
 	fi
-	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees|HOST_VIDEO Phase-1'; then \
+	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees|HOST_VIDEO Phase-|vgpu-disp-%04x|vgpu_rs_hv_hold'; then \
 		echo "ELF AUDIT FAIL: fault-injection or host-video string found in production vgpu_rs.ko .rodata!" >&2; \
 		exit 1; \
 	fi
@@ -338,11 +338,16 @@ elf-audit:
 			echo "ELF AUDIT FAIL: positive control failed (vgpu_hv_optin_init missing in vgpu_rs_host_video.ko)!" >&2; \
 			exit 1; \
 		fi; \
+		if ! readelf -sW vgpu_rs_host_video.ko | grep -q 'pci_alloc_host_bridge' || \
+		   ! readelf -sW vgpu_rs_host_video.ko | grep -q 'vmap'; then \
+			echo "ELF AUDIT FAIL: positive control failed (Phase-2/3 PCI/vmap imports missing in vgpu_rs_host_video.ko)!" >&2; \
+			exit 1; \
+		fi; \
 		if ! readelf -p .modinfo vgpu_rs_host_video.ko 2>/dev/null | grep -q 'parm=host_video:'; then \
 			echo "ELF AUDIT FAIL: positive control failed (host_video param missing in vgpu_rs_host_video.ko)!" >&2; \
 			exit 1; \
 		fi; \
-		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_host_video.ko contains vgpu_hv_optin_init + host_video param ==="; \
+		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_host_video.ko contains vgpu_hv_optin_init + pci_alloc_host_bridge + vmap + host_video param ==="; \
 	fi
 
 clean:
