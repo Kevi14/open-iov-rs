@@ -2325,7 +2325,8 @@ fn handle_rm_control<O: RpcMedOps>(
         tx_slice
     };
 
-    let Some((rpc_res, rsp_len_raw)) = ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, send_slice, rsp)
+    let Some((mut rpc_res, rsp_len_raw)) =
+        ops.host_raw_rpc(RPC_FN_GSP_RM_CONTROL, send_slice, rsp)
     else {
         if cmd == 0x2080_012b {
             ops.ctrl_golden_promote_abort(true);
@@ -2364,17 +2365,33 @@ fn handle_rm_control<O: RpcMedOps>(
                     let _ = wr_u32(rsp, 16, gp_u32);
                 }
                 rsp_len = need_guest;
-            } else if rsp_len >= ctrl_hdr {
-                if let Some(tail) = rsp.get_mut(rsp_len..need_guest) {
-                    tail.fill(0);
+            } else {
+                // Truncated reply (< need_host): never promote to NV_OK.
+                let claimed_ok = rpc_res == 0 && (rsp_len < 16 || rd_u32(rsp, 12) == Some(0));
+                if claimed_ok {
+                    rpc_res = NV_ERR_GENERIC;
+                    if rsp_len >= 16 {
+                        let _ = wr_u32(rsp, 12, NV_ERR_GENERIC);
+                    }
                 }
-                if cmd == 0x0080_1f02 {
-                    let _ = wr_u32(rsp, ctrl_hdr.saturating_add(12), r620_nvjpg_inst);
+                if rsp_len >= ctrl_hdr {
+                    let zero_from = if claimed_ok { ctrl_hdr } else { rsp_len };
+                    if let Some(tail) = rsp.get_mut(zero_from..need_guest) {
+                        tail.fill(0);
+                    }
+                    if cmd == 0x0080_1f02 {
+                        let _ = wr_u32(rsp, ctrl_hdr.saturating_add(8), 0);
+                        let _ = wr_u32(rsp, ctrl_hdr.saturating_add(12), r620_nvjpg_inst);
+                    }
+                    if let Ok(gp_u32) = u32::try_from(r620_guest_psz) {
+                        let _ = wr_u32(rsp, 16, gp_u32);
+                    }
+                    rsp_len = need_guest;
+                } else if rsp_len >= 20 {
+                    if let Ok(gp_u32) = u32::try_from(r620_guest_psz) {
+                        let _ = wr_u32(rsp, 16, gp_u32);
+                    }
                 }
-                if let Ok(gp_u32) = u32::try_from(r620_guest_psz) {
-                    let _ = wr_u32(rsp, 16, gp_u32);
-                }
-                rsp_len = need_guest;
             }
         }
     }
@@ -4631,6 +4648,7 @@ mod tests {
                 seen_tx_psz: u32,
                 seen_nvjpg_inst: u32,
                 short_err_mode: bool,
+                trunc_ok_len: usize,
                 posted_len: usize,
                 last_res: u32,
             }
@@ -4649,6 +4667,19 @@ mod tests {
                         }
                         let _ = wr_u32(rsp_out, 12, NV_ERR_NOT_SUPPORTED);
                         return Some((NV_ERR_NOT_SUPPORTED, n));
+                    }
+                    if self.trunc_ok_len != 0 {
+                        let n = self.trunc_ok_len.min(tx_in.len()).min(rsp_out.len());
+                        if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
+                            copy_bytes(d, s);
+                        }
+                        if n >= 16 {
+                            let _ = wr_u32(rsp_out, 12, 0);
+                        }
+                        if let Some(d) = rsp_out.get_mut(24..n) {
+                            d.fill(0xee);
+                        }
+                        return Some((0, n));
                     }
                     let n = tx_in.len().min(rsp_out.len());
                     if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
@@ -4711,6 +4742,7 @@ mod tests {
                 seen_tx_psz: 0,
                 seen_nvjpg_inst: 0,
                 short_err_mode: false,
+                trunc_ok_len: 0,
                 posted_len: 0,
                 last_res: 99,
             };
@@ -4777,6 +4809,27 @@ mod tests {
             assert_eq!(rd_u32(&rsp_big, 16), Some(16));
             assert!(rsp_big[24..36].iter().all(|&b| b == 0), "short error body must be zeroed with no stale leak");
             assert_eq!(rd_u32(&rsp_big, 36), Some(7), "instanceId must be restored on short error reply");
+
+            // 5) Truncated host reply claiming NV_OK (34 B for 0x0080_1f02) MUST fail closed
+            rops.short_err_mode = false;
+            rops.trunc_ok_len = 34;
+            rsp_big.fill(0xdd);
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 14, &req_jpg, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, NV_ERR_GENERIC);
+            assert_eq!(rd_u32(&rsp_big, 12), Some(NV_ERR_GENERIC));
+            assert_eq!(rops.posted_len, 40);
+            assert_eq!(rd_u32(&rsp_big, 16), Some(16));
+            assert!(rsp_big[24..36].iter().all(|&b| b == 0), "truncated NV_OK body & pad bytes must be zeroed");
+            assert_eq!(rd_u32(&rsp_big, 36), Some(7), "instanceId must be restored on truncated reply");
+
+            // 6) Sub-header truncated reply (20 B) claiming NV_OK MUST fail closed and restore paramsSize
+            rops.trunc_ok_len = 20;
+            rsp_big.fill(0xdd);
+            mdev_handle_rpc_v2(&cfg, &mut rops, &mut insts, RPC_FN_GSP_RM_CONTROL, 15, &req_jpg, &mut tx_big, &mut rsp_big);
+            assert_eq!(rops.last_res, NV_ERR_GENERIC);
+            assert_eq!(rd_u32(&rsp_big, 12), Some(NV_ERR_GENERIC));
+            assert_eq!(rd_u32(&rsp_big, 16), Some(16));
+            assert_eq!(rops.posted_len, 20);
         }
     }
 }
