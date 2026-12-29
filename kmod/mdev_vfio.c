@@ -3907,10 +3907,16 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		 * marking blocks FreeClean; quarantine on failure (Astra #1). */
 		if (scrub_started) {
 			ktime_t t0 = ktime_get();
+			bool pf_ok;
+
 			zrc = vgpu_rs_phys_vram_zero(d, m->slice.base, m->slice.size);
 			if (zrc == 0 &&
 			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SCRUB_READBACK_FAIL))
 				zrc = -EIO;
+			pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
+				READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+			if (!pf_ok && zrc == 0)
+				zrc = -ESHUTDOWN;
 			mutex_lock(&d->heap_lock);
 			vgpu_fbheap_scrub_done(d->fbheap, &t, fence,
 					       zrc == 0 ? 1 : 0,

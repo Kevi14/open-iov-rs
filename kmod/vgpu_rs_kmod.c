@@ -1185,6 +1185,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	if (!d || !d->chip_detected || !d->bar0_lo || !d->pramin_wc || len == 0 ||
 	    (phys_fb_off & 3u) || (len & 3u))
 		return -EINVAL;
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+		return -ESHUTDOWN;
 	if (phys_fb_off + len < phys_fb_off)
 		return -EINVAL;
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
@@ -1239,6 +1242,11 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 				pr_err("vgpu_rs: CE scrub quiesce FAILED after readback mismatch — refusing reuse (fail-closed)\n");
 				return -EIO;
 			}
+		} else if (crc == -ESHUTDOWN) {
+			/* PF-stop / emergency reset tripped after CE doorbell was rung:
+			 * NEVER fall back to WC PRAMIN while CE DMA or PCIe reset may be live! */
+			pr_err("vgpu_rs: CE scrub aborted by PF-stop/reset — refusing WC PRAMIN fallback (fail-closed)\n");
+			return -ESHUTDOWN;
 		} else if (crc == -ETIMEDOUT) {
 			/* Timeout with GPU work potentially in flight: MUST confirm channel
 			 * preempt/free before falling back to WC PRAMIN CPU zeroing! */
@@ -1248,6 +1256,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 			}
 			pr_warn("vgpu_rs: CE scrub quiesced cleanly after timeout — falling back to WC PRAMIN\n");
 		}
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+			return -ESHUTDOWN;
 		/* -ENODEV / -EINVAL: scrubber disabled or unaligned (nothing submitted) -> safe fallback. */
 	}
 
@@ -1262,14 +1273,27 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		u32 rb;
 		u64 t_chunk, hw_ns;
 
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+			return -ESHUTDOWN;
+
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
 			u32 win_reg = d->chip.reg_pbus_bar0_window;
+			u32 win_rb;
+
 			mb();
 			writel(reg_val, d->bar0_lo + win_reg);
-			(void)readl(d->bar0_lo + win_reg);
+			win_rb = readl(d->bar0_lo + win_reg);
 			rmb();
+			if (win_rb != reg_val) {
+				d->pramin_win_valid = false;
+				spin_unlock_irqrestore(&d->pramin_lock, flags);
+				pr_err("vgpu_rs: phys_vram_zero BAR0_WINDOW mismatch want=0x%08x got=0x%08x\n",
+				       reg_val, win_rb);
+				return -EIO;
+			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}

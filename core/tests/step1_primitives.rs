@@ -87,3 +87,26 @@ fn slice_and_va_hole_checks() {
     assert!(!window_in_host_va_hole(HOST_VA_HOLE_END));
     assert!(touches_host_va_hole(u64::MAX - 0x100, 0x200));
 }
+
+#[test]
+fn decode_ga102_pde_preserves_high_sysmem_bits_above_52() {
+    use vgpu_core::gmmu_ga102::{Ga102PdeTarget, decode_ga102_pde};
+
+    // High physical address >= 2^52 (bits 52..55 set, 256 B aligned) must not truncate
+    // under the 48-bit PT_BIG SYSMEM address mask.
+    let hi_pa: u64 = 0x00f1_2345_6789_ab00u64;
+    // PDE layout: is_pte=0 (bit 0), ap=SYS_COH=2 (bits [2:1]), PT_BIG addr at bits [51:4] (= pa >> 4).
+    let raw = ((hi_pa >> 8) << 4) | (2u64 << 1);
+    assert_eq!(decode_ga102_pde(raw, true), Ga102PdeTarget::Sys(hi_pa));
+}
+
+#[test]
+fn bar1_sync_state_quarantined_never_needs_sync() {
+    use vgpu_core::submission::Bar1SyncState;
+
+    let mut st = Bar1SyncState::new();
+    st.mark_dirty();
+    assert!(st.needs_sync());
+    st.quarantined = true;
+    assert!(!st.needs_sync());
+}
