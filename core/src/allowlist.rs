@@ -569,6 +569,7 @@ pub proof fn lemma_deny_by_default_surfaces()
         spec_classify_rm_control(0x0073_0101) == Action::Deny,
         spec_classify_rm_control(0x402c_0105) == Action::Deny,
         spec_classify_internal_ctrl(0x2080_1803) == Action::Forward,
+        spec_classify_internal_ctrl(0x2080_0122) == Action::Deny,
         spec_classify_internal_ctrl(0xc56f_0100) == Action::Deny,
         spec_classify_deferred_icmd(0x2080_012b) == Action::Forward,
         spec_classify_deferred_icmd(0x2080_0a6c) == Action::Deny,
@@ -580,6 +581,8 @@ pub proof fn lemma_deny_by_default_surfaces()
 {
     assert(
         (0x2080_1803u32 & 0xffff_0000u32) == 0x2080_0000u32
+            && (0x2080_1803u32 >> 16u32) == 0x2080u32
+            && (0x2080_0122u32 >> 16u32) == 0x2080u32
             && (0xc56f_0100u32 & 0xffff_0000u32) == 0xc56f_0000u32
             && (0xc1a2_0001u32 & 0xffff_0000u32) == 0xc1a2_0000u32
             && (0xc1d0_0001u32 & 0xffff_0000u32) == 0xc1d0_0000u32

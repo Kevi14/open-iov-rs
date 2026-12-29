@@ -181,12 +181,11 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
         assert(spec_is_privileged_ctrl(cmd) ==> (
             cmd != 0x2080_0a4bu32 && cmd != 0x2080_0a01u32 && !spec_is_host_display_ctrl(cmd)
         )) by {
-            let cls = cmd >> 16;
             assert(
-                (cls == 0x208fu32
-                    || cls == 0x402cu32
-                    || cls == 0x2081u32
-                    || cls == 0x2082u32
+                ((cmd >> 16u32) == 0x208fu32
+                    || (cmd >> 16u32) == 0x402cu32
+                    || (cmd >> 16u32) == 0x2081u32
+                    || (cmd >> 16u32) == 0x2082u32
                     || cmd == 0x2080_0122u32
                     || cmd == 0x2080_0178u32
                     || cmd == 0x2080_019du32
@@ -205,9 +204,10 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
                     ==> (
                         cmd != 0x2080_0a4bu32
                             && cmd != 0x2080_0a01u32
-                            && cls != 0x0073u32
-                            && cls != 0xc372u32
-                            && !((cls & 0xff00u32) >= 0xc500u32 && (cls & 0xff00u32) <= 0xcb00u32)
+                            && (cmd >> 16u32) != 0x0073u32
+                            && (cmd >> 16u32) != 0xc372u32
+                            && !(((cmd >> 16u32) & 0xff00u32) >= 0xc500u32
+                                && ((cmd >> 16u32) & 0xff00u32) <= 0xcb00u32)
                     )
             ) by (bit_vector);
         };

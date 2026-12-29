@@ -465,7 +465,7 @@ fn translate_mem_desc<O: RpcMedOps>(
         return false;
     };
     if size == 0 {
-        return true;
+        return base == 0;
     }
     if base.checked_add(size).is_none() {
         return false;
@@ -1252,6 +1252,21 @@ fn handle_rm_alloc<O: RpcMedOps>(
                             let _ = wr_u32(dp, 20, 0);
                         }
                     } else {
+                        // Non-shadowed discrete channel instanceMem (k == 0): when guest-supplied
+                        // (orig_sz > 0), MUST have a non-zero guest FB offset and >= 4 KiB size
+                        // because inst_base == 0 is the "absent" sentinel across every Astra C1 /
+                        // PDB guard. Empty descriptors (orig_base == 0 && orig_sz == 0) remain
+                        // allowed so GSP-RM allocates host-private instanceMem.
+                        if k == 0 && shadow_hdl == 0 {
+                            let orig_base = rd_u64(dp, 0).unwrap_or(0);
+                            let orig_sz = rd_u64(dp, 8).unwrap_or(0);
+                            if (orig_base != 0 && orig_sz == 0)
+                                || (orig_sz != 0 && (orig_base == 0 || orig_sz < 0x1000u64))
+                            {
+                                post_rpc_reject(ops, RPC_FN_GSP_RM_ALLOC, NV_ERR_GENERIC, rpc_seq, req, rsp, 16);
+                                return;
+                            }
+                        }
                         let inst_cnt = ops.snapshot_insts(inst_snap);
                         if !translate_mem_desc(cfg, ops, inst_snap, inst_cnt, dp) {
                             if shadow_hdl != 0 {
@@ -1628,6 +1643,7 @@ fn handle_rm_control<O: RpcMedOps>(
     let mut saved_promote_pa = [0u64; 16];
     let mut saved_promote_cnt: usize = 0;
     let mut saved_init_pa: u64 = 0;
+    let mut saved_init_translated = false;
     let mut saved_gr_hc: u32 = 0;
     let mut saved_gr_hc_off: usize = 0;
     let mut saved_rusd_pa: u64 = 0;
@@ -2047,6 +2063,7 @@ fn handle_rm_control<O: RpcMedOps>(
                     return;
                 };
                 let _ = wr_u64(tx_slice, ctrl_hdr.saturating_add(24), host_pa);
+                saved_init_translated = true;
             }
         }
         ops.ctrl_sync_vas(false);
@@ -2244,6 +2261,7 @@ fn handle_rm_control<O: RpcMedOps>(
                         return;
                     };
                     let _ = wr_u64(tx_slice, def_body.saturating_add(24), host_pa);
+                    saved_init_translated = true;
                 }
                 ops.ctrl_sync_vas(false);
             }
@@ -2540,7 +2558,7 @@ fn handle_rm_control<O: RpcMedOps>(
             }
             k = k.saturating_add(1);
         }
-        if cmd == 0x2080_012d && saved_init_pa != 0 {
+        if cmd == 0x2080_012d && saved_init_translated {
             let _ = wr_u64(rsp_slice, ctrl_hdr.saturating_add(24), saved_init_pa);
         }
     }
@@ -2608,7 +2626,7 @@ fn handle_rm_control<O: RpcMedOps>(
                     }
                     k = k.saturating_add(1);
                 }
-            } else if saved_def_icmd == 0x2080_012d && saved_init_pa != 0 {
+            } else if saved_def_icmd == 0x2080_012d && saved_init_translated {
                 let _ = wr_u64(rsp_slice, def_body.saturating_add(24), saved_init_pa);
             }
         }
@@ -2731,11 +2749,21 @@ fn handle_dup_object<O: RpcMedOps>(
         return;
     };
     let rsp_len = rsp_len_raw.min(rsp.len());
+    if rpc_res == 0 && rsp_len < 20 {
+        ops.post_reply(RPC_FN_DUP_OBJECT, NV_ERR_GENERIC, rpc_seq, req);
+        return;
+    }
     if let Some(rsp_slice) = rsp.get_mut(..rsp_len) {
-        if rsp_slice.len() >= 20 {
+        if rsp_slice.len() >= 4 {
             let _ = wr_u32(rsp_slice, 0, hc);
+        }
+        if rsp_slice.len() >= 8 {
             let _ = wr_u32(rsp_slice, 4, hp);
+        }
+        if rsp_slice.len() >= 16 {
             let _ = wr_u32(rsp_slice, 12, hcs);
+        }
+        if rsp_slice.len() >= 20 {
             let _ = wr_u32(rsp_slice, 16, hos);
         }
         ops.post_reply(RPC_FN_DUP_OBJECT, rpc_res, rpc_seq, rsp_slice);
@@ -4909,17 +4937,24 @@ mod tests {
             last_fn: u32,
             last_res: u32,
             last_posted_status: u32,
+            last_posted_hc: u32,
+            last_posted_hcs: u32,
             last_tx_hos: u32,
             last_posted_hos: u32,
             last_tx_gpa: u64,
+            last_posted_init_pa: u64,
+            dup_short_reply: Option<(u32, usize)>,
             inst_pa: u64,
         }
         impl RpcMedOps for BatchCOps {
             fn post_reply(&mut self, fn_num: u32, result: u32, _rpc_seq: u32, payload: &[u8]) {
                 self.last_fn = fn_num;
                 self.last_res = result;
+                self.last_posted_hc = rd_u32(payload, 0).unwrap_or(0);
                 self.last_posted_status = rd_u32(payload, 12).unwrap_or(0);
+                self.last_posted_hcs = rd_u32(payload, 12).unwrap_or(0);
                 self.last_posted_hos = rd_u32(payload, 16).unwrap_or(0);
+                self.last_posted_init_pa = rd_u64(payload, 24 + 24).unwrap_or(u64::MAX);
             }
             fn host_raw_rpc(
                 &mut self,
@@ -4928,14 +4963,27 @@ mod tests {
                 rsp_out: &mut [u8],
             ) -> Option<(u32, usize)> {
                 self.fwd_calls += 1;
+                if fn_num == RPC_FN_DUP_OBJECT {
+                    self.last_tx_hos = rd_u32(tx_in, 16).unwrap_or(0);
+                    if let Some((res, len)) = self.dup_short_reply {
+                        let n = len.min(tx_in.len()).min(rsp_out.len());
+                        if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
+                            copy_bytes(d, s);
+                        }
+                        return Some((res, n));
+                    }
+                }
                 let n = tx_in.len().min(rsp_out.len());
                 if let (Some(d), Some(s)) = (rsp_out.get_mut(..n), tx_in.get(..n)) {
                     copy_bytes(d, s);
                 }
-                if fn_num == RPC_FN_DUP_OBJECT {
-                    self.last_tx_hos = rd_u32(tx_in, 16).unwrap_or(0);
-                } else if fn_num == RPC_FN_GSP_RM_CONTROL {
-                    self.last_tx_gpa = rd_u64(tx_in, 24 + 48).unwrap_or(0);
+                if fn_num == RPC_FN_GSP_RM_CONTROL {
+                    let cmd = rd_u32(tx_in, 8).unwrap_or(0);
+                    if cmd == 0x2080_012d {
+                        self.last_tx_gpa = rd_u64(tx_in, 24 + 24).unwrap_or(0);
+                    } else {
+                        self.last_tx_gpa = rd_u64(tx_in, 24 + 48).unwrap_or(0);
+                    }
                 }
                 Some((0, n))
             }
@@ -5003,9 +5051,13 @@ mod tests {
             last_fn: 0,
             last_res: 0,
             last_posted_status: 0,
+            last_posted_hc: 0,
+            last_posted_hcs: 0,
             last_tx_hos: 0,
             last_posted_hos: 0,
             last_tx_gpa: 0,
+            last_posted_init_pa: u64::MAX,
+            dup_short_reply: None,
             inst_pa: 0x0001_0000, // guest FB offset of active channel inst_base
         };
 
@@ -5095,5 +5147,52 @@ mod tests {
         assert_eq!(ops.fwd_calls, 2);
         assert_eq!(ops.last_res, 0);
         assert_eq!(ops.last_tx_gpa, cfg.slice.base);
+
+        // 6) INITIALIZE_CTX (0x2080_012d) FBMEM gpa == 0 && esz > 0 translates to slice.base AND restores 0 on reply.
+        let mut req_init = [0u8; 24 + 56];
+        let _ = wr_u32(&mut req_init, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut req_init, 4, 0x0080_0001);
+        let _ = wr_u32(&mut req_init, 8, 0x2080_012d);
+        let _ = wr_u32(&mut req_init, 16, 56);
+        let _ = wr_u32(&mut req_init, 24 + 4, 0xc1d0_0001); // hClient
+        let _ = wr_u32(&mut req_init, 24 + 8, 0xffff_ffff); // chId unspecified
+        let _ = wr_u32(&mut req_init, 24 + 12, 0xc1d0_0001); // hChClient
+        let _ = wr_u64(&mut req_init, 24 + 24, 0); // gpa == 0 (FBMEM)
+        let _ = wr_u32(&mut req_init, 24 + 32, 0); // pattr = FBMEM
+        let _ = wr_u64(&mut req_init, 24 + 48, 0x2000); // esz == 0x2000
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_CONTROL, 10, &req_init, &mut tx, &mut rsp);
+        assert_eq!(ops.fwd_calls, 3);
+        assert_eq!(ops.last_res, 0);
+        assert_eq!(ops.last_tx_gpa, cfg.slice.base);
+        assert_eq!(ops.last_posted_init_pa, 0, "reply must restore guest gpa=0, not leak cfg.slice.base");
+
+        // 7) DUP_OBJECT short error reply (16 B) restores hc/hp/hcs; short NV_OK fails closed.
+        ops.dup_short_reply = Some((NV_ERR_NOT_SUPPORTED, 16));
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_DUP_OBJECT, 11, &req_dup, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_NOT_SUPPORTED);
+        assert_eq!(ops.last_posted_hc, 0xc1d0_0001);
+        assert_eq!(ops.last_posted_hcs, 0xc1d0_0001);
+
+        ops.dup_short_reply = Some((0, 16));
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_DUP_OBJECT, 12, &req_dup, &mut tx, &mut rsp);
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
+        ops.dup_short_reply = None;
+
+        // 8) Discrete channel alloc (0xc56f) with FBMEM instanceMem.base == 0 MUST be rejected.
+        let mut req_ch = [0u8; 32 + 296];
+        let mut tx_ch = [0u8; 32 + 296];
+        let mut rsp_ch = [0u8; 32 + 296];
+        let _ = wr_u32(&mut req_ch, 0, 0xc1d0_0001);
+        let _ = wr_u32(&mut req_ch, 4, 0x0080_0001);
+        let _ = wr_u32(&mut req_ch, 8, 0x2222_0001);
+        let _ = wr_u32(&mut req_ch, 12, 0xc56f); // Ampere GPFIFO channel
+        // instanceMem at 32 + 144: base = 0, size = 0x1000, aspace = 2 (ADDR_FBMEM)
+        let _ = wr_u64(&mut req_ch, 32 + 144, 0);
+        let _ = wr_u64(&mut req_ch, 32 + 144 + 8, 0x1000);
+        let _ = wr_u32(&mut req_ch, 32 + 144 + 16, 2);
+        let before_fwd = ops.fwd_calls;
+        mdev_handle_rpc_v2(&cfg, &mut ops, &mut insts, RPC_FN_GSP_RM_ALLOC, 13, &req_ch, &mut tx_ch, &mut rsp_ch);
+        assert_eq!(ops.fwd_calls, before_fwd, "discrete FBMEM instanceMem.base == 0 must never be forwarded");
+        assert_eq!(ops.last_res, NV_ERR_GENERIC);
     }
 }
