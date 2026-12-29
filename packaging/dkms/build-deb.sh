@@ -102,12 +102,14 @@ cat > "${ROOT}/DEBIAN/postinst" <<EOF
 set -e
 PKG="vgpu_rs"
 VER="${DKMS_VER}"
-if [ "\$1" = "configure" ]; then
+if [ "\$1" = "configure" ] || [ "\$1" = "abort-upgrade" ]; then
   if command -v dkms >/dev/null 2>&1; then
-    dkms add -m "\${PKG}" -v "\${VER}" 2>/dev/null || true
+    if ! dkms status -m "\${PKG}" -v "\${VER}" 2>/dev/null | grep -Fq "\${VER}"; then
+      dkms add -m "\${PKG}" -v "\${VER}"
+    fi
     if [ -d "/lib/modules/\$(uname -r)/build" ]; then
-      dkms build -m "\${PKG}" -v "\${VER}" -k "\$(uname -r)" || true
-      dkms install -m "\${PKG}" -v "\${VER}" -k "\$(uname -r)" || true
+      dkms build -m "\${PKG}" -v "\${VER}" -k "\$(uname -r)"
+      dkms install -m "\${PKG}" -v "\${VER}" -k "\$(uname -r)" --force
     fi
   fi
 fi
@@ -130,6 +132,9 @@ EOF
 chmod 0755 "${ROOT}/DEBIAN/postinst" "${ROOT}/DEBIAN/prerm"
 
 mkdir -p "${OUT_DIR}"
-OUT_DEB="${OUT_DIR}/vgpu-rs-dkms_${DEB_VER}_${DEB_ARCH}.deb"
+# Keep tilde (${DEB_VER}) inside DEBIAN/control for dpkg version ordering,
+# while using ${VER} (no '~') in the filename because GitHub Releases rewrites
+# '~' to '.' in uploaded asset names and would break SHA256SUMS verification.
+OUT_DEB="${OUT_DIR}/vgpu-rs-dkms_${VER}_${DEB_ARCH}.deb"
 dpkg-deb --root-owner-group --build "${ROOT}" "${OUT_DEB}"
 echo "Built ${OUT_DEB}"

@@ -1,4 +1,5 @@
 %global debug_package %{nil}
+%global __strip /bin/true
 %define _build_id_links none
 
 Name:           vgpu-rs-dkms
@@ -42,17 +43,17 @@ ln -s /usr/src/vgpu_rs-%{dkms_version}/scripts/vgpu-rs-ctl.sh %{buildroot}/usr/s
 
 %post
 if command -v dkms >/dev/null 2>&1; then
-  dkms add -m vgpu_rs -v %{dkms_version} 2>/dev/null || true
+  dkms add -m vgpu_rs -v %{dkms_version} --rpm_safe_upgrade 2>/dev/null || true
   if [ -d "/lib/modules/$(uname -r)/build" ]; then
-    dkms build -m vgpu_rs -v %{dkms_version} -k "$(uname -r)" || true
-    dkms install -m vgpu_rs -v %{dkms_version} -k "$(uname -r)" || true
+    dkms build -m vgpu_rs -v %{dkms_version} -k "$(uname -r)"
+    dkms install -m vgpu_rs -v %{dkms_version} -k "$(uname -r)" --force
   fi
 fi
 
 %preun
 if [ "$1" = "0" ] || [ "$1" = "1" ]; then
   if command -v dkms >/dev/null 2>&1; then
-    dkms remove -m vgpu_rs -v %{dkms_version} --all 2>/dev/null || true
+    dkms remove -m vgpu_rs -v %{dkms_version} --all --rpm_safe_upgrade 2>/dev/null || true
   fi
 fi
 

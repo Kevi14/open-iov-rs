@@ -11,7 +11,11 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    SCRIPT_SOURCE="$(readlink -f "${SCRIPT_SOURCE}" 2>/dev/null || printf '%s' "${SCRIPT_SOURCE}")"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_SOURCE}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KMOD_DIR="${ROOT_DIR}/kmod"
 RUST_OBJ="${KMOD_DIR}/vgpu_rs_rust.o_shipped"
@@ -296,6 +300,18 @@ cmd_build() {
         esac
         shift
     done
+
+    if [[ ! -f "${KMOD_DIR}/Makefile" && -f "${ROOT_DIR}/dkms.conf" ]]; then
+        if [[ "${mode}" == "rust" ]]; then
+            die "DKMS package installs prebuilt vgpu_rs_rust.o_shipped; '--rust-only' requires a full git checkout."
+        fi
+        local kdir="${KDIR:-/lib/modules/$(uname -r)/build}"
+        info "Detected DKMS source tree (${ROOT_DIR}); building vgpu_rs.ko via Kbuild..."
+        make -C "${kdir}" M="${ROOT_DIR}" KCFLAGS="-I${ROOT_DIR} -I${ROOT_DIR}/include" modules
+        [[ -f "${ROOT_DIR}/vgpu_rs.ko" ]] || die "Build succeeded but ${ROOT_DIR}/vgpu_rs.ko is missing."
+        info "Built ${ROOT_DIR}/vgpu_rs.ko (or run 'dkms autoinstall' to install into /lib/modules)"
+        return 0
+    fi
 
     local make_args=(-C "${KMOD_DIR}")
     if [[ -n "${KDIR:-}" ]]; then

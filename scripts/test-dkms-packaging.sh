@@ -38,14 +38,16 @@ if command -v dpkg-deb >/dev/null 2>&1; then
     --arch "x86_64" \
     --rust-obj "${DUMMY_OBJ}" \
     --out "${TMP}/out-deb"
-  DEB="${TMP}/out-deb/vgpu-rs-dkms_0.8.0~alpha.2_amd64.deb"
+  DEB="${TMP}/out-deb/vgpu-rs-dkms_0.8.0-alpha.2_amd64.deb"
   test -f "${DEB}"
-  dpkg-deb --info "${DEB}" | grep -q 'Architecture: amd64'
-  dpkg-deb --info "${DEB}" | grep -q 'Version: 0.8.0~alpha.2'
-  dpkg-deb --contents "${DEB}" | grep -q './usr/lib/modprobe.d/vgpu_rs-dkms.conf'
-  dpkg-deb --contents "${DEB}" | grep -q './usr/src/vgpu_rs-0.8.0-alpha.2/dkms.conf'
-  dpkg-deb --contents "${DEB}" | grep -q './usr/sbin/vgpu-rs-ctl'
-  if dpkg-deb --contents "${DEB}" | grep -Eq 'vgpu_rs_fault_hooks\.c|vgpu_rs_hv_optin\.c'; then
+  dpkg-deb --info "${DEB}" > "${TMP}/deb.info"
+  dpkg-deb --contents "${DEB}" > "${TMP}/deb.contents"
+  grep -q 'Architecture: amd64' "${TMP}/deb.info"
+  grep -q 'Version: 0.8.0~alpha.2' "${TMP}/deb.info"
+  grep -q './usr/lib/modprobe.d/vgpu_rs-dkms.conf' "${TMP}/deb.contents"
+  grep -q './usr/src/vgpu_rs-0.8.0-alpha.2/dkms.conf' "${TMP}/deb.contents"
+  grep -q './usr/sbin/vgpu-rs-ctl' "${TMP}/deb.contents"
+  if grep -Eq 'vgpu_rs_fault_hooks\.c|vgpu_rs_hv_optin\.c' "${TMP}/deb.contents"; then
     echo "ERROR: non-production C source leaked into .deb!" >&2
     exit 1
   fi
@@ -63,10 +65,11 @@ if command -v rpmbuild >/dev/null 2>&1; then
     --out "${TMP}/out-rpm"
   RPM="${TMP}/out-rpm/vgpu-rs-dkms-0.8.0-0.1.alpha.2.x86_64.rpm"
   test -f "${RPM}"
-  rpm -qlp "${RPM}" | grep -qx '/usr/lib/modprobe.d/vgpu_rs-dkms.conf'
-  rpm -qlp "${RPM}" | grep -qx '/usr/src/vgpu_rs-0.8.0-alpha.2/dkms.conf'
-  rpm -qlp "${RPM}" | grep -qx '/usr/sbin/vgpu-rs-ctl'
-  if rpm -qlp "${RPM}" | grep -Eq 'vgpu_rs_fault_hooks\.c|vgpu_rs_hv_optin\.c'; then
+  rpm -qlp "${RPM}" > "${TMP}/rpm.contents"
+  grep -qx '/usr/lib/modprobe.d/vgpu_rs-dkms.conf' "${TMP}/rpm.contents"
+  grep -qx '/usr/src/vgpu_rs-0.8.0-alpha.2/dkms.conf' "${TMP}/rpm.contents"
+  grep -qx '/usr/sbin/vgpu-rs-ctl' "${TMP}/rpm.contents"
+  if grep -Eq 'vgpu_rs_fault_hooks\.c|vgpu_rs_hv_optin\.c' "${TMP}/rpm.contents"; then
     echo "ERROR: non-production C source leaked into .rpm!" >&2
     exit 1
   fi
