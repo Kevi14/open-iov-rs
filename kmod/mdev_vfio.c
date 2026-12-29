@@ -306,13 +306,24 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	{
 		unsigned long pflags;
 		u32 ci;
+		bool shadow_fw_confirmed = !m->teardown_quarantined &&
+					   !READ_ONCE(d->pf_fatal_reset) &&
+					   READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+
+		mutex_lock(&m->pt_lock);
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].shadow)
-				mdev_detach_chan_shadow_locked(m, &m->chans[ci], true);
+				mdev_detach_chan_shadow_locked(m, &m->chans[ci],
+							       shadow_fw_confirmed);
 		}
+		mutex_unlock(&m->pt_lock);
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
+		m->chan_hi_water = 0;
+		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
 		mdev_alloc_mem_clear_all_locked(m);
@@ -333,8 +344,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
 			memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
 			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-						 (size_t)bslot.pd0_bytes, true) != 0)
+			if (!mdev_zero_bar1_slot_pts_locked(d, &bslot, m->bar1_pd0_cache))
 				bar1_wr_ok = false;
 		}
 		if (!bar1_wr_ok)
@@ -1598,8 +1608,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
 		memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
 		memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-		if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-					 (size_t)bslot.pd0_bytes, true) != 0)
+		if (!mdev_zero_bar1_slot_pts_locked(d, &bslot, m->bar1_pd0_cache))
 			bar1_wr_ok = false;
 	}
 	if (!bar1_wr_ok)
@@ -2014,17 +2023,21 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 			continue;
 		mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 		(void)vgpu_chan_submit_deactivate(&ch->submit);
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		ch->active = false;
 		ch->inst_base = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 	}
 	{
 		unsigned long pflags;
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		m->chan_hi_water = 0;
 		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 	}
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
@@ -3133,7 +3146,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						bool rc_notified = false;
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
+						mutex_lock(&m->pt_lock);
 						mdev_detach_chan_shadow_locked(m, ch, true);
+						mutex_unlock(&m->pt_lock);
 						mutex_lock(&m->map_lock);
 						if (ch->token_bound) {
 							vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -3145,6 +3160,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						(void)vgpu_chan_submit_deactivate(&ch->submit);
 						ch->pending_submit_seq = 0ULL;
 						ch->pending_submit_canceled = false;
+						down_write(&m->inst_wr_sem);
 						spin_lock_irqsave(&m->pdb_lock, pflags);
 						{
 							u64 freed_inst = (!ch->inst_is_sys) ? ch->inst_base : 0ULL;
@@ -3159,6 +3175,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 							ch->active = false;
 							ch->inst_base = 0;
 							spin_unlock_irqrestore(&m->pdb_lock, pflags);
+							up_write(&m->inst_wr_sem);
 							if (freed_inst)
 								mdev_invalidate_inst_base_ptes(m, freed_inst);
 						}
@@ -3298,10 +3315,21 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					continue;
 				mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 				(void)vgpu_chan_submit_deactivate(&ch->submit);
+				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
+			}
+			{
+				unsigned long pflags;
+				down_write(&m->inst_wr_sem);
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				m->chan_hi_water = 0;
+				bitmap_zero(m->inst_pdb_bloom, 4096);
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
 			}
 			pr_warn("vgpu_rs[vm%u]: dma_unmap escalated to quarantined VM root teardown (roots_freed=%d) before IOMMU revocation & unpin\n",
 				m->vm_id, roots_freed ? 1 : 0);
@@ -3624,6 +3652,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	spin_lock_init(&m->bar_root_lock);
 	mutex_init(&m->unmap_lock);
 	mutex_init(&m->chan_lock);
+	init_rwsem(&m->inst_wr_sem);
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
 	mutex_init(&m->map_lock);
@@ -3707,7 +3736,11 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	}
 	if (vgpu_handlemap_init(m->hmap) != VGPU_OK ||
 	    vgpu_tokenmap_init(m->tmap) != VGPU_OK ||
-	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK) {
+	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK ||
+	    vgpu_bar1_scratch_set_hash_key_v1(m->bar1_scratch, d->pt_hash_key[0],
+					      d->pt_hash_key[1]) != VGPU_OK ||
+	    vgpu_vas_scratch_set_hash_key_v1(m->vas_scratch, d->pt_hash_key[0],
+					     d->pt_hash_key[1]) != VGPU_OK) {
 		rc = -EINVAL;
 		goto err_put;
 	}

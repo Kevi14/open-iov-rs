@@ -73,8 +73,9 @@ SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
-	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
-	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_siphash24_u64s_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_scratch_set_hash_key_v1 vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_scratch_set_hash_key_v1 vgpu_vas_mirror_pd3_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
@@ -155,8 +156,9 @@ TCB_SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
-	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
-	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_siphash24_u64s_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_scratch_set_hash_key_v1 vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_scratch_set_hash_key_v1 vgpu_vas_mirror_pd3_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \

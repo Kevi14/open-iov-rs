@@ -1439,6 +1439,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				}
 			}
 
+			down_write(&m->inst_wr_sem);
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			prev_submit = ch->submit;
 			memset(ch, 0, sizeof(*ch));
@@ -1520,6 +1521,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 				}
 			}
 			spin_unlock_irqrestore(&m->pdb_lock, pflags);
+			up_write(&m->inst_wr_sem);
 			/* Handoff complete: ch->active=true with ctrl_sys_ranges is now visible
 			 * under chan_lock, so mark committed and clear rpc_alloc_inflight under pin_lock. */
 			mutex_lock(&m->pin_lock);
@@ -1857,6 +1859,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			nd->child_dirty = true;
 			nd->hash_valid = false;
 			nd->reserved_slot = -1;
+			nd->reserved_slot_host_owned = false;
 			mdev_propagate_child_dirty(nd);
 			levels[k].pa = (u64)nd->dma;
 			levels[k].ap = 4u; /* GMMU_APERTURE_SYS_COH */
@@ -1875,6 +1878,7 @@ static uint32_t mdev_rpc_vas_copy_cb(void *vctx, uint64_t va_lo,
 			u8 ls = levels[cnt - 1u].page_shift;
 			u32 lmask = (ls == 21u) ? 0xffu : (is_v3 ? ((ls == 56u) ? 1u : 0x1ffu) : ((ls == 47u) ? 3u : 0x1ffu));
 			nodes[cnt - 1u]->reserved_slot = (s32)((va_lo >> ls) & lmask);
+			nodes[cnt - 1u]->reserved_slot_host_owned = true;
 		}
 		wmb();
 	}
@@ -2311,10 +2315,13 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				}
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, m->chans[k].submit.incarnation);
+				mutex_lock(&m->pt_lock);
 				mdev_detach_chan_shadow_locked(m, &m->chans[k], true);
+				mutex_unlock(&m->pt_lock);
 				(void)vgpu_chan_submit_deactivate(&m->chans[k].submit);
 				m->chans[k].pending_submit_seq = 0ULL;
 				m->chans[k].pending_submit_canceled = false;
+				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (m->chans[k].hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)m->chans[k].hw_inst_dma;
@@ -2327,6 +2334,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				m->chans[k].active = false;
 				m->chans[k].inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
 				if (freed_inst)
 					mdev_invalidate_inst_base_ptes(m, freed_inst);
 			}
@@ -2429,10 +2437,13 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				}
 				mutex_unlock(&m->map_lock);
 				mdev_detach_ce_pre_overlays_chan(m, k, ch->submit.incarnation);
+				mutex_lock(&m->pt_lock);
 				mdev_detach_chan_shadow_locked(m, ch, true);
+				mutex_unlock(&m->pt_lock);
 				(void)vgpu_chan_submit_deactivate(&ch->submit);
 				ch->pending_submit_seq = 0ULL;
 				ch->pending_submit_canceled = false;
+				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				if (ch->hw_inst_dma && freed_host_cnt < ARRAY_SIZE(m->rpc_free_host_dmas))
 					m->rpc_free_host_dmas[freed_host_cnt++] = (u64)ch->hw_inst_dma;
@@ -2446,6 +2457,7 @@ static void mdev_rpc_free_commit_cb(void *vctx, uint32_t hr, uint32_t hp,
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
 				if (freed_inst)
 					mdev_invalidate_inst_base_ptes(m, freed_inst);
 			}

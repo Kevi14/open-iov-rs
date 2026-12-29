@@ -2353,6 +2353,8 @@ unsafe extern "C" fn kani_vas_acquire(
                 gcopy_valid: 0,
                 hash_valid: 0,
                 reserved_slot: -1,
+                reserved_slot_host_owned: 0,
+                pad: 0,
                 last_hash: 0,
             },
         );

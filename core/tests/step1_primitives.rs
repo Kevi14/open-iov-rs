@@ -110,3 +110,20 @@ fn bar1_sync_state_quarantined_never_needs_sync() {
     st.quarantined = true;
     assert!(!st.needs_sync());
 }
+
+#[test]
+fn siphash24_keyed_avalanche_and_nonzero_tag() {
+    use vgpu_core::gmmu_ga102::{siphash24_u64s, siphash24_u64s_tag_nonzero};
+
+    let mut data = [0u64; 32];
+    let h0 = siphash24_u64s(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, 1, &data);
+    let h_other_key = siphash24_u64s(0xdead_beef_cafe_babe, 0x0f0e_0d0c_0b0a_0908, 1, &data);
+    let h_other_dom = siphash24_u64s(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, 2, &data);
+    assert_ne!(h0, h_other_key);
+    assert_ne!(h0, h_other_dom);
+    assert_ne!(siphash24_u64s_tag_nonzero(0, 0, 0, &[]), 0);
+
+    data[17] ^= 1u64 << 63;
+    let h_flip = siphash24_u64s(0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908, 1, &data);
+    assert_ne!(h0, h_flip);
+}

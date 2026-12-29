@@ -124,6 +124,7 @@ void mdev_detach_chan_shadow_locked(struct vgpu_rs_mdev *m,
 	struct vgpu_ce_shadow_chan *sc;
 
 	lockdep_assert_held(&m->chan_lock);
+	lockdep_assert_held(&m->pt_lock);
 	if (!ch || !ch->shadow)
 		return;
 	sc = ch->shadow;
@@ -228,6 +229,7 @@ void mdev_dispose_all_shadows_locked(struct vgpu_rs_mdev *m,
 	u32 ci;
 
 	lockdep_assert_held(&m->chan_lock);
+	lockdep_assert_held(&m->pt_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].shadow)
 			mdev_detach_chan_shadow_locked(m, &m->chans[ci], allow_dma_release);
