@@ -1663,6 +1663,21 @@ int32_t  vgpu_boot_teardown_tu102(
     const struct vgpu_tu102_direct_params *unload_params
 );
 
+/* -------------------------------------------------------------------------
+ * Opt-in Host Video Output (Option D) Verus-verified isolation exports
+ * ------------------------------------------------------------------------- */
+#define VGPU_HV_VM_ID               0xffff0001u
+#define VGPU_HV_BAR0_SHADOW_RAM     0u
+#define VGPU_HV_BAR0_DIRECT_DISPLAY 1u
+#define VGPU_HV_BAR0_TRAPPED_KMMIO  2u
+#define VGPU_HV_BAR0_OUT_OF_BOUNDS  3u
+
+uint32_t vgpu_host_video_classify_bar0_page_v1(uint32_t offset, uint32_t bar0_size, uint32_t is_v3);
+uint32_t vgpu_host_video_needs_4k_guard_v1(uint32_t offset);
+uint64_t vgpu_host_video_validate_vram_v1(uint64_t req_bytes, uint64_t usable_bytes);
+int32_t  vgpu_host_video_relocate_fb_v1(uint64_t slice_base, uint64_t slice_size, uint64_t rel_off, uint64_t len, uint64_t *out_phys);
+uint32_t vgpu_host_video_allow_disp_rpc_v1(uint32_t is_ctrl, uint32_t id);
+
 #ifdef __cplusplus
 }
 #endif

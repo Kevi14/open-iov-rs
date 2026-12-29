@@ -241,6 +241,11 @@ struct vgpu_rs_dev {
 	/* Host-only physical Copy Engine MEMSET VRAM scrubber (#34) */
 	struct mutex ce_scrub_lock;
 	struct vgpu_host_ce_scrub *ce_scrub;
+
+#ifdef VGPU_HOST_VIDEO
+	/* Opt-in Host Video Output (Option D) state (compiled out by default) */
+	struct vgpu_hv_state *hv;
+#endif
 };
 
 /* Host GPU helpers implemented in vgpu_rs_kmod.c */

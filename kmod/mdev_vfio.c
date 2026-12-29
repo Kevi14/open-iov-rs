@@ -5,6 +5,7 @@
 
 #include <linux/sort.h>
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_rs_host_video.h"
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
@@ -4142,7 +4143,9 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			"NVIDIA TU11x 8GiB VRAM Slice (Verus-verified)",
 		};
 		const char *const *names;
-		u64 usable = d->usable_size;
+		u64 hv_reserved = vgpu_hv_optin_reserved_bytes(d);
+		u64 usable = (d->usable_size > hv_reserved) ? (d->usable_size - hv_reserved) : 0ULL;
+		u32 max_slots = hv_reserved ? (VGPU_FBHEAP_MAX_SLICES - 1u) : VGPU_FBHEAP_MAX_SLICES;
 		int i;
 
 		if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
@@ -4162,7 +4165,7 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			g_mdev_types[i].mtype.pretty_name = names[i];
 			g_mdev_types[i].vram_bytes = slice_sizes[i];
 			g_mdev_types[i].max_instances =
-				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
+				(u32)min_t(u64, max_slots, cnt);
 		}
 	}
 	mutex_lock(&g_singleton_lock);
