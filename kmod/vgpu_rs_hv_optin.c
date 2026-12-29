@@ -146,8 +146,10 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 
 		if (scrub_started) {
 			int zrc = vgpu_rs_phys_vram_zero(d, hv->slice.base, hv->slice.size);
+			bool pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
+				     READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
 
-			scrub_ok = (zrc == 0);
+			scrub_ok = (zrc == 0 && pf_ok);
 			mutex_lock(&d->heap_lock);
 			(void)vgpu_fbheap_scrub_done(d->fbheap, &tick, fence,
 						     scrub_ok ? 1u : 0u,

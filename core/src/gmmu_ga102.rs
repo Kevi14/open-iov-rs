@@ -165,8 +165,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         r matches Ga102PdeTarget::Sys(pa) ==> (
             !entry_valid_spec(entry)
                 && spec_pde_ap(entry) == Some(Ap::Sys)
-                && ((!is_big_pt && (pa & 0xfffu64) == 0u64)
-                    || (is_big_pt && (pa & 0xffu64) == 0u64))
+                && ((!is_big_pt
+                    && pa == (((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64)
+                    && (pa & 0xfffu64) == 0u64)
+                    || (is_big_pt
+                        && pa == (((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64)
+                        && (pa & 0xffu64) == 0u64))
         ),
 {
     if entry_valid(entry) {
@@ -194,12 +198,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         },
         Some(Ap::Sys) => {
             let pa = if is_big_pt {
-                ((entry >> 4) & 0x0fff_ffff_ffffu64) << 8
+                ((entry >> 4) & 0x0000_ffff_ffff_ffffu64) << 8
             } else {
                 ((entry >> 8) & 0x0fff_ffff_ffffu64) << 12
             };
             proof {
-                assert(((((entry >> 4u64) & 0x0fff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
+                assert(((((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
                 assert(((((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) & 0xfffu64) == 0u64) by (bit_vector);
             }
             Ga102PdeTarget::Sys(pa)

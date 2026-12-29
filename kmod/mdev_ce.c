@@ -1378,6 +1378,9 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		u64 pb_va;
 		u32 dw;
 
+		if ((steps & 31u) == 31u)
+			cond_resched();
+
 		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL, gpe, 8, false)) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gpe read va=0x%llx cur=%u\n",
 					    m->vm_id, ch->gp_offset + (u64)cur * 8ULL, cur);
