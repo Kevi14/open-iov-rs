@@ -4021,6 +4021,9 @@ static struct mdev_driver vgpu_rs_mdev_driver = {
 	.driver = {
 		.name = "vgpu_rs_mdev",
 		.owner = THIS_MODULE,
+#ifdef VGPU_HAVE_DRIVER_SUPPORT_OVERRIDE
+		.support_driver_override = true,
+#endif
 	},
 };
 

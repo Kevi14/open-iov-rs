@@ -31,7 +31,7 @@ use vgpu_core::gmmu_ga102::{
 use vgpu_core::gmmu_v3::{
     V3_CANONICAL_SPARSE_PDE, V3_CANONICAL_SPARSE_PTE, V3_SYS_ADDR_MASK, V3LeafTarget,
     V3Pd0BigEntry, V3PdeTarget, decode_v3_leaf, decode_v3_pd0_big, decode_v3_pde,
-    v3_build_sys_leaf_sanitized, v3_encode_sys_pde_big, v3_encode_sys_pde4k,
+    v3_build_sys_leaf_sanitized_ex, v3_encode_sys_pde_big, v3_encode_sys_pde4k,
     v3_encode_vram_pde_big, v3_encode_vram_pde4k, v3_pte_ap, v3_pte_is_sparse,
     v3_synth_4k_from_large, v3_translate_bar1_vid_leaf, v3_translate_vas_vid_leaf, v3_va_indices,
 };
@@ -88,7 +88,7 @@ trait GmmuFmt {
     fn pte_ap(entry: u64) -> Option<Ap>;
     fn sys_leaf_is_msg_kind(entry: u64) -> bool;
     fn sys_dma_valid(dma: u64) -> bool;
-    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64) -> Option<u64>;
+    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64, force_uncached: bool) -> Option<u64>;
     fn translate_vas_vid_leaf(sl: VramSlice, gpte: u64, leaf_bytes: u64, insts: &[u64]) -> u64;
     fn translate_bar1_vid_leaf(sl: VramSlice, gpte: u64, leaf_bytes: u64, insts: &[u64]) -> u64;
     fn synth_4k_from_large(gp: u64, sub: u64) -> Option<u64>;
@@ -184,7 +184,7 @@ impl GmmuFmt for GmmuV2 {
     }
 
     #[inline]
-    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64) -> Option<u64> {
+    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64, _force_uncached: bool) -> Option<u64> {
         build_sys_leaf_sanitized(gpte, hdma, leaf_bytes)
     }
 
@@ -331,8 +331,8 @@ impl GmmuFmt for GmmuV3 {
     }
 
     #[inline]
-    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64) -> Option<u64> {
-        v3_build_sys_leaf_sanitized(gpte, hdma, leaf_bytes)
+    fn build_sys_leaf(gpte: u64, hdma: u64, leaf_bytes: u64, force_uncached: bool) -> Option<u64> {
+        v3_build_sys_leaf_sanitized_ex(gpte, hdma, leaf_bytes, force_uncached)
     }
 
     #[inline]
@@ -1608,7 +1608,7 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
                     }
                 }
             }
-            match F::build_sys_leaf(gpte, dma0, leaf_bytes) {
+            match F::build_sys_leaf(gpte, dma0, leaf_bytes, sl.size != 0) {
                 Some(hpte) => {
                     *sys_cnt = sys_cnt.saturating_add(1);
                     (hpte, false)
@@ -1859,10 +1859,11 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                         .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
                                         .and_then(|gpa| ops.pin_gpa(gpa));
                                     let nv = if let Some((hdma, _)) = pinned {
-                                        F::build_sys_leaf(g_big, hdma, PAGE_4K).map_or(0, |hpte| {
-                                            *sys_cnt = sys_cnt.saturating_add(1);
-                                            hpte
-                                        })
+                                        F::build_sys_leaf(g_big, hdma, PAGE_4K, sl.size != 0)
+                                            .map_or(0, |hpte| {
+                                                *sys_cnt = sys_cnt.saturating_add(1);
+                                                hpte
+                                            })
                                     } else {
                                         split_pin_fail = true;
                                         0
@@ -2092,7 +2093,10 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                                                     });
                                                                 if let Some((hdma, _)) = pinned {
                                                                     F::build_sys_leaf(
-                                                                        gp, hdma, PAGE_4K,
+                                                                        gp,
+                                                                        hdma,
+                                                                        PAGE_4K,
+                                                                        sl.size != 0,
                                                                     )
                                                                     .map_or(0, |hpte| {
                                                                         *sys_cnt = sys_cnt
@@ -4067,5 +4071,26 @@ mod tests {
             b_0fb.pool[idx_0fb].host_entries[0], stale_sys_pde,
             "0FB PD1 reserved_slot holding firmware SYS_COH PDE must be preserved"
         );
+    }
+
+    #[test]
+    fn v3_sys_leaf_forces_pcf_uncached_on_discrete_gb202_but_preserves_on_0fb_gb20b() {
+        // Cached guest VER3 SYS_COH leaf (VALID=1, AP=2 SYS_COH -> 0x4, PCF[0]=0 cached, PRIV=1 bit4 -> 0x10)
+        let gpte_cached = 1u64 | (2u64 << 1) | 0x10u64 | 0x0002_0000u64;
+        let hdma = 0x0004_0000u64;
+
+        // Discrete PCIe GB202 (force_uncached = true): BIT(3) MUST be set, PRIV (bit 4) MUST be cleared.
+        let h_disc = v3_build_sys_leaf_sanitized_ex(gpte_cached, hdma, PAGE_4K, true)
+            .expect("discrete GB202 VER3 sys leaf must succeed");
+        assert_ne!(h_disc & 0x08u64, 0, "GB202 discrete SYSMEM leaf must set PCF UNCACHED (BIT 3)");
+        assert_eq!(h_disc & 0x10u64, 0, "PRIV bit 4 must always be cleared");
+        assert_eq!(h_disc & 0x000f_ffff_ffff_f000u64, hdma);
+
+        // 0FB NVLink-C2C GB20B (force_uncached = false): guest PCF[0]=0 preserved, PRIV cleared.
+        let h_0fb = v3_build_sys_leaf_sanitized_ex(gpte_cached, hdma, PAGE_4K, false)
+            .expect("0FB GB20B VER3 sys leaf must succeed");
+        assert_eq!(h_0fb & 0x08u64, 0, "0FB GB20B SYSMEM leaf preserves coherent L2 caching");
+        assert_eq!(h_0fb & 0x10u64, 0, "PRIV bit 4 must always be cleared");
+        assert_eq!(h_0fb & 0x000f_ffff_ffff_f000u64, hdma);
     }
 }
