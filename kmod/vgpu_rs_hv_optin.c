@@ -149,6 +149,7 @@ struct vgpu_hv_state {
 	bool ioremap_krp_active;
 	struct kprobe iounmap_kp;
 	bool iounmap_kp_active;
+	bool ioremap_shutting_down;
 	atomic64_t ioremap_redirects;
 	atomic64_t iounmap_intercepts;
 	spinlock_t map_lock;
@@ -161,6 +162,7 @@ struct vgpu_hv_state {
 #if defined(CONFIG_PCI_MSI) && defined(CONFIG_IRQ_DOMAIN_HIERARCHY)
 	struct fwnode_handle *msi_fwnode;
 	struct irq_domain *msi_domain;
+	spinlock_t msi_lock;
 	unsigned int msi_virqs[VGPU_HV_MAX_MSI_VECS];
 	unsigned long msi_alloc_bitmap;
 	unsigned long msi_pending_mask;
@@ -195,6 +197,7 @@ struct vgpu_hv_state {
 	/* Phase 3: Dedicated vgpu-disp kthread & bounds-checked display RPC queue */
 	struct task_struct *disp_thread;
 	struct completion disp_ready;
+	struct completion self_check_done;
 	spinlock_t disp_lock;
 	wait_queue_head_t disp_wq;
 	struct vgpu_hv_disp_req disp_q[VGPU_HV_DISP_Q_LEN];
@@ -267,18 +270,25 @@ static int vgpu_hv_msi_domain_alloc(struct irq_domain *domain,
 				    void *arg)
 {
 	struct vgpu_hv_state *hv = domain->host_data;
-	unsigned int i;
+	unsigned long flags;
+	unsigned int i, order;
 	int hwirq_base;
 
 	(void)arg;
 	if (!hv || nr_irqs == 0 || nr_irqs > VGPU_HV_MAX_MSI_VECS)
 		return -EINVAL;
 
+	order = order_base_2(nr_irqs);
+	spin_lock_irqsave(&hv->msi_lock, flags);
 	hwirq_base = bitmap_find_free_region(&hv->msi_alloc_bitmap,
-					     VGPU_HV_MAX_MSI_VECS,
-					     order_base_2(nr_irqs));
-	if (hwirq_base < 0)
+					     VGPU_HV_MAX_MSI_VECS, order);
+	if (hwirq_base < 0) {
+		spin_unlock_irqrestore(&hv->msi_lock, flags);
 		return -ENOSPC;
+	}
+	for (i = 0; i < nr_irqs; i++)
+		clear_bit((unsigned int)hwirq_base + i, &hv->msi_pending_mask);
+	spin_unlock_irqrestore(&hv->msi_lock, flags);
 
 	for (i = 0; i < nr_irqs; i++) {
 		unsigned int hw = (unsigned int)hwirq_base + i;
@@ -286,8 +296,14 @@ static int vgpu_hv_msi_domain_alloc(struct irq_domain *domain,
 		irq_domain_set_info(domain, virq + i, hw,
 				    &vgpu_hv_msi_chip, hv,
 				    handle_edge_irq, NULL, NULL);
-		WRITE_ONCE(hv->msi_virqs[hw], virq + i);
 	}
+
+	/* Publish msi_virqs[] only AFTER irq_domain_set_info() has initialized
+	 * every irq_desc so concurrent injection cannot fire uninitialized IRQs. */
+	spin_lock_irqsave(&hv->msi_lock, flags);
+	for (i = 0; i < nr_irqs; i++)
+		WRITE_ONCE(hv->msi_virqs[(unsigned int)hwirq_base + i], virq + i);
+	spin_unlock_irqrestore(&hv->msi_lock, flags);
 	return 0;
 }
 
@@ -297,16 +313,36 @@ static void vgpu_hv_msi_domain_free(struct irq_domain *domain,
 	struct vgpu_hv_state *hv = domain->host_data;
 	struct irq_data *d0 = irq_domain_get_irq_data(domain, virq);
 	unsigned int i;
+	bool have_hw = false;
+	unsigned int base = 0;
+	unsigned long flags;
 
-	if (hv && d0 && d0->hwirq < VGPU_HV_MAX_MSI_VECS) {
-		unsigned int base = (unsigned int)d0->hwirq;
+	if (hv && d0 && d0->hwirq < VGPU_HV_MAX_MSI_VECS &&
+	    nr_irqs > 0 && nr_irqs <= VGPU_HV_MAX_MSI_VECS) {
+		base = (unsigned int)d0->hwirq;
+		have_hw = true;
 
-		for (i = 0; i < nr_irqs && base + i < VGPU_HV_MAX_MSI_VECS; i++)
+		/* Clear virq slots and pending bits first so no new irq_work can
+		 * inject these vectors, then synchronize any in-flight hardirq
+		 * handler BEFORE freeing irq_desc or recycling the hwirq bits. */
+		spin_lock_irqsave(&hv->msi_lock, flags);
+		for (i = 0; i < nr_irqs && base + i < VGPU_HV_MAX_MSI_VECS; i++) {
 			WRITE_ONCE(hv->msi_virqs[base + i], 0);
+			clear_bit(base + i, &hv->msi_pending_mask);
+		}
+		spin_unlock_irqrestore(&hv->msi_lock, flags);
+
+		irq_work_sync(&hv->msi_irq_work);
+	}
+
+	irq_domain_free_irqs_common(domain, virq, nr_irqs);
+
+	if (have_hw) {
+		spin_lock_irqsave(&hv->msi_lock, flags);
 		bitmap_release_region(&hv->msi_alloc_bitmap, base,
 				      order_base_2(nr_irqs));
+		spin_unlock_irqrestore(&hv->msi_lock, flags);
 	}
-	irq_domain_free_irqs_common(domain, virq, nr_irqs);
 }
 
 static const struct irq_domain_ops vgpu_hv_msi_domain_ops = {
@@ -630,7 +666,8 @@ static int vgpu_hv_ioremap_entry(struct kretprobe_instance *ri,
 
 	rcu_read_lock();
 	hv = rcu_dereference(g_hv_active);
-	if (hv && hv->vbar0_res_active && hv->hybrid_bar0) {
+	if (hv && !READ_ONCE(hv->ioremap_shutting_down) &&
+	    hv->vbar0_res_active && hv->hybrid_bar0) {
 		resource_size_t start = hv->vbar0_res.start;
 
 		if (phys_addr >= start) {
@@ -664,7 +701,8 @@ static int vgpu_hv_ioremap_ret(struct kretprobe_instance *ri,
 
 	rcu_read_lock();
 	hv = rcu_dereference(g_hv_active);
-	if (hv && hv->hv_gen == ctx->hv_gen && hv->hybrid_bar0) {
+	if (hv && !READ_ONCE(hv->ioremap_shutting_down) &&
+	    hv->hv_gen == ctx->hv_gen && hv->hybrid_bar0) {
 		unsigned long redir_va = (unsigned long)hv->hybrid_bar0 +
 					 (unsigned long)ctx->off;
 		unsigned long flags;
@@ -727,10 +765,16 @@ static int vgpu_hv_iounmap_pre(struct kprobe *p, struct pt_regs *regs)
 			/* Swap the caller's hybrid_bar0 pointer back to its paired
 			 * real __ioremap_caller VA so Linux iounmap() frees the
 			 * original vm_struct cleanly with zero warnings while keeping
-			 * hybrid_bar0 pinned until vgpu_hv_optin_exit(). */
+			 * hybrid_bar0 pinned until vgpu_hv_optin_exit(). If a buggy
+			 * caller passes an unpaired/double-unmapped address inside
+			 * hybrid_bar0, never allow real iounmap() to free our shared
+			 * vmap — redirect to NULL to fail safely instead of double-freeing. */
 			if (orig) {
 				regs->di = (unsigned long)orig;
 				atomic64_inc(&hv->iounmap_intercepts);
+			} else {
+				regs->di = 0;
+				pr_warn_ratelimited("vgpu_rs: HOST_VIDEO suppressed unpaired iounmap inside hybrid_bar0\n");
 			}
 		}
 	}
@@ -767,14 +811,20 @@ static int vgpu_hv_kprobes_init(struct vgpu_hv_state *hv)
 	return 0;
 }
 
-static void vgpu_hv_kprobes_exit(struct vgpu_hv_state *hv)
+static void vgpu_hv_kprobes_stop_ioremap(struct vgpu_hv_state *hv)
 {
-	u32 i;
-
+	WRITE_ONCE(hv->ioremap_shutting_down, true);
 	if (hv->ioremap_krp_active) {
 		unregister_kretprobe(&hv->ioremap_krp);
 		hv->ioremap_krp_active = false;
 	}
+}
+
+static void vgpu_hv_kprobes_exit(struct vgpu_hv_state *hv)
+{
+	u32 i;
+
+	vgpu_hv_kprobes_stop_ioremap(hv);
 	if (hv->iounmap_kp_active) {
 		unregister_kprobe(&hv->iounmap_kp);
 		hv->iounmap_kp_active = false;
@@ -796,6 +846,11 @@ static int vgpu_hv_kprobes_init(struct vgpu_hv_state *hv)
 {
 	(void)hv;
 	return 0;
+}
+
+static void vgpu_hv_kprobes_stop_ioremap(struct vgpu_hv_state *hv)
+{
+	(void)hv;
 }
 
 static void vgpu_hv_kprobes_exit(struct vgpu_hv_state *hv)
@@ -1182,7 +1237,8 @@ static int vgpu_hv_vpci_init(struct vgpu_hv_state *hv)
 #endif
 	bridge->sysdata = &hv->pci_sd;
 #else
-	bridge->domain_nr = dom;
+	/* Keep bridge->domain_nr at PCI_DOMAIN_NR_NOT_SET so pci_free_host_bridge()
+	 * never calls ida_free() on an unallocated emulated domain ID. */
 	bridge->sysdata = hv;
 #endif
 #if defined(CONFIG_PCI_MSI) && defined(CONFIG_IRQ_DOMAIN_HIERARCHY)
@@ -1212,16 +1268,28 @@ static int vgpu_hv_vpci_init(struct vgpu_hv_state *hv)
 #endif
 		if (!host_video_autoprobe) {
 #ifdef VGPU_HAVE_DEVICE_SET_DRIVER_OVERRIDE
-			(void)device_set_driver_override(&vdev->dev, "vgpu_rs_hv_hold");
+			rc = device_set_driver_override(&vdev->dev, "vgpu_rs_hv_hold");
 #else
-			(void)driver_set_override(&vdev->dev, &vdev->driver_override,
-						  "vgpu_rs_hv_hold",
-						  strlen("vgpu_rs_hv_hold"));
+			rc = driver_set_override(&vdev->dev, &vdev->driver_override,
+						 "vgpu_rs_hv_hold",
+						 strlen("vgpu_rs_hv_hold"));
 #endif
+			if (rc) {
+				pr_err("vgpu_rs: HOST_VIDEO failed to lock driver_override rc=%d\n",
+				       rc);
+				pci_dev_put(vdev);
+				pci_stop_root_bus(bridge->bus);
+				pci_remove_root_bus(bridge->bus);
+				pci_unlock_rescan_remove();
+				pci_free_host_bridge(bridge);
+				vgpu_hv_msi_exit(hv);
+				return rc;
+			}
 		}
 		pci_dev_put(vdev);
 	}
 
+	pci_bus_claim_resources(bridge->bus);
 	pci_bus_add_devices(bridge->bus);
 	pci_unlock_rescan_remove();
 
@@ -1285,10 +1353,10 @@ static int vgpu_hv_disp_thread_fn(void *arg)
 		bool have_req = false;
 		unsigned long flags;
 
-		wait_event_interruptible(hv->disp_wq,
-					 kthread_should_stop() ||
-					 READ_ONCE(hv->disp_stopping) ||
-					 READ_ONCE(hv->disp_head) != READ_ONCE(hv->disp_tail));
+		wait_event(hv->disp_wq,
+			   kthread_should_stop() ||
+			   READ_ONCE(hv->disp_stopping) ||
+			   READ_ONCE(hv->disp_head) != READ_ONCE(hv->disp_tail));
 
 		if (kthread_should_stop() || READ_ONCE(hv->disp_stopping))
 			break;
@@ -1459,12 +1527,15 @@ static int vgpu_hv_run_self_check(struct vgpu_hv_state *hv)
 	}
 #endif
 
-	/* 5. Verify vgpu-disp kthread end-to-end Verus validation round-trip. */
+	/* 5. Verify vgpu-disp kthread end-to-end Verus validation round-trip.
+	 *    Uses hv->self_check_done (heap-owned in hv, outliving vgpu-disp
+	 *    teardown) so a timeout can never leave a dangling stack pointer. */
 	{
-		DECLARE_COMPLETION_ONSTACK(done);
 		unsigned long flags;
 		u32 next_tail;
+		bool queued = false;
 
+		reinit_completion(&hv->self_check_done);
 		spin_lock_irqsave(&hv->disp_lock, flags);
 		next_tail = (hv->disp_tail + 1u) % VGPU_HV_DISP_Q_LEN;
 		if (next_tail != hv->disp_head) {
@@ -1477,13 +1548,18 @@ static int vgpu_hv_run_self_check(struct vgpu_hv_state *hv)
 			slot->has_fb_surface = true;
 			slot->fb_rel_off = 0ULL;
 			slot->fb_len = PAGE_SIZE;
-			slot->done = &done;
+			slot->done = &hv->self_check_done;
 			hv->disp_tail = next_tail;
+			queued = true;
 		}
 		spin_unlock_irqrestore(&hv->disp_lock, flags);
+		if (!queued) {
+			pr_err("vgpu_rs: HOST_VIDEO self-check failed (disp queue full)\n");
+			return -ENOSPC;
+		}
 		wake_up(&hv->disp_wq);
 
-		if (!wait_for_completion_timeout(&done, 2 * HZ) ||
+		if (!wait_for_completion_timeout(&hv->self_check_done, 2 * HZ) ||
 		    atomic64_read(&hv->disp_rpc_ok) < 1) {
 			pr_err("vgpu_rs: HOST_VIDEO self-check failed (vgpu-disp round-trip)\n");
 			return -EFAULT;
@@ -1503,6 +1579,10 @@ int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp)
 
 	if (!host_video)
 		return 0;
+#ifndef CONFIG_X86_64
+	pr_err("vgpu_rs: host_video=1 Option-D hybrid BAR0 is currently supported on x86_64 only\n");
+	return -EOPNOTSUPP;
+#endif
 	if (!boot_gsp) {
 		pr_err("vgpu_rs: host_video=1 requires boot_gsp=1\n");
 		return -EINVAL;
@@ -1528,6 +1608,10 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 
 	if (!host_video)
 		return 0;
+#ifndef CONFIG_X86_64
+	pr_err("vgpu_rs: host_video=1 Option-D hybrid BAR0 is currently supported on x86_64 only\n");
+	return -EOPNOTSUPP;
+#endif
 
 	if (!d || !d->gsp_booted || !d->fbheap) {
 		pr_err("vgpu_rs: host_video=1 requires boot_gsp=1 and an initialized discrete FbHeap\n");
@@ -1556,10 +1640,12 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 	spin_lock_init(&hv->disp_lock);
 	init_waitqueue_head(&hv->disp_wq);
 	init_completion(&hv->disp_ready);
+	init_completion(&hv->self_check_done);
 #if defined(CONFIG_X86_64) && defined(CONFIG_KPROBES)
 	spin_lock_init(&hv->map_lock);
 #endif
 #if defined(CONFIG_PCI_MSI) && defined(CONFIG_IRQ_DOMAIN_HIERARCHY)
+	spin_lock_init(&hv->msi_lock);
 	init_irq_work(&hv->msi_irq_work, vgpu_hv_msi_irq_work_fn);
 #endif
 
@@ -1669,13 +1755,18 @@ void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 
 	/* Strict LIFO teardown:
 	 * 1. Stop vgpu-disp kthread before tearing down PCI / MSI / GSP paths.
-	 * 2. Remove virtual PCI root bridge (8000:00:00.0) so no driver can map BAR0.
-	 * 3. Unpublish g_hv_active + RCU sync, unregister kprobes, flush deferred iounmaps.
-	 * 4. Unregister kmmio probes + RCU sync before vunmap(hybrid_bar0).
+	 * 2. Stop new ioremap redirects FIRST while keeping kprobe(iounmap) and
+	 *    g_hv_active active so any driver unbinding during pci_remove_root_bus()
+	 *    still has its iounmap(hybrid_bar0) cleanly swapped to paired orig_va.
+	 * 3. Remove virtual PCI root bridge (8000:00:00.0).
+	 * 4. Unpublish g_hv_active + RCU sync, unregister kprobe(iounmap), and
+	 *    free any remaining unpaired original ioremap VAs.
 	 * 5. Quiesce MSI irq_work and remove MSI parent domain + fwnode.
-	 * 6. vunmap(hybrid_bar0), free shadow pages, release iomem_resources.
+	 * 6. Restore display PTEs, vunmap(hybrid_bar0), free shadow pages, release
+	 *    iomem_resources.
 	 * 7. Release and physically CE-scrub Verus FbHeap host slice. */
 	vgpu_hv_disp_exit(hv);
+	vgpu_hv_kprobes_stop_ioremap(hv);
 	vgpu_hv_vpci_exit(hv);
 
 	mutex_lock(&g_hv_global_lock);
