@@ -242,6 +242,9 @@ struct vgpu_rs_dev {
 	struct mutex ce_scrub_lock;
 	struct vgpu_host_ce_scrub *ce_scrub;
 
+	/* Per-boot cryptographic 128-bit SipHash-2-4 key for VAS & BAR1 PT caches */
+	u64 pt_hash_key[2];
+
 #ifdef VGPU_HOST_VIDEO
 	/* Opt-in Host Video Output (Option D) state (compiled out by default) */
 	struct vgpu_hv_state *hv;

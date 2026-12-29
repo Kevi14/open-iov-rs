@@ -867,7 +867,9 @@ struct vgpu_bar1_mirror_stats {
 };
 
 struct vgpu_bar1_scratch;
-size_t  vgpu_bar1_scratch_size(void);
+size_t   vgpu_bar1_scratch_size(void);
+int32_t  vgpu_bar1_scratch_set_hash_key_v1(struct vgpu_bar1_scratch *scratch, uint64_t k0, uint64_t k1);
+uint64_t vgpu_siphash24_u64s_v1(uint64_t k0, uint64_t k1, uint64_t domain, const uint64_t *entries, size_t count);
 int32_t vgpu_bar1_mirror_pd0_v1(
     const struct vgpu_bar1_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
@@ -888,6 +890,8 @@ struct vgpu_vas_pt_info {
     uint32_t gcopy_valid;
     uint32_t hash_valid;
     int32_t  reserved_slot;
+    uint32_t reserved_slot_host_owned;
+    uint32_t pad;
     uint64_t last_hash;
 };
 
@@ -920,6 +924,7 @@ struct vgpu_vas_mirror_result {
 
 struct vgpu_vas_scratch;
 size_t   vgpu_vas_scratch_size(void);
+int32_t  vgpu_vas_scratch_set_hash_key_v1(struct vgpu_vas_scratch *scratch, uint64_t k0, uint64_t k1);
 int32_t  vgpu_vas_mirror_pd3_v1(
     const struct vgpu_vas_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
