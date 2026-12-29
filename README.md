@@ -184,7 +184,7 @@ See [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the full modu
 
 - **`core/` (`vgpu-core`, `14.5k` LoC, Verus-verified, 100% live-wired):** `#![no_std]`, `#![forbid(unsafe_code)]` isolation primitives and state machines — `ArchProfile` (Turing, Ampere, Ada, Blackwell, GB10 `0FB`), `FbHeap` (disjoint VRAM slices past reserved regions, scrub & poison state machine, O(1) `in_slice_range_with_blocks`), GMMU v2/v3 leaf relocation & sanitization helpers, ReBAR/legacy BAR1 partitioning, host-owned CE shadow ring & precopy validator, `HandleMap` & `TokenMap`, RPC allowlist & mediation, and release/submission state machines.
 - **`hw/` (`vgpu-hw`, `24.0k` LoC, unverified Rust):** `#![no_std]`, `#![forbid(unsafe_code)]` — Turing direct Falcon PIO, GA102/AD102 Booter-Load, GB202 FSP-COT (`570.144`), and GB10/GB20B SEC2-COT-v2 (`580.178.04`) GSP-RM bring-up/teardown FSMs, WPR2/sysmem layout & ELF/FMC staging, R570/R580 RPC codec & mediator (`vgpu_mdev_handle_rpc_v2`), unified `GmmuFmt` V2/V3 VAS & BAR1 mirror engine, CE shadow scanner, and guest emulated BAR0/GSP model.
-- **`ffi/` (`vgpu-ffi`, `13.4k` LoC incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `176` `extern "C"` exports; `43` Kani harnesses covering `85/85` `TCB_SYMS` and `117/176` total exports), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`85` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
+- **`ffi/` (`vgpu-ffi`, `13.4k` LoC incl. Kani harnesses) + `staticlib/`:** `unsafe` C ABI (`include/vgpu_rs.h`, `43` Kani harnesses), compiled with `panic=abort` into `kmod/vgpu_rs_rust.o_shipped` (`129` `TCB_SYMS` verified panic-free on `x86_64` and `aarch64`).
 - **`kmod/` (`vgpu_rs.ko`, `22.3k` LoC, unverified Linux C):** Linux VFIO-mdev kernel module (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) handling locking, VFIO pinning/unmap, DMA, PRAMIN, VAS fast-verify, and DKMS packaging (`kmod/Kbuild`, `kmod/dkms.conf`).
 
 See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md) for the formal verification scope and trust boundary, [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md) for the full verified & experimental GPU list, [`docs/PRODUCTION_GUIDE.md`](docs/PRODUCTION_GUIDE.md) for deployment, DKMS packaging, QEMU/Proxmox attachment, and troubleshooting, and [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md) for Windows guest setup.
@@ -198,7 +198,7 @@ See [`DESIGN.md`](DESIGN.md) for the full design rationale, [`docs/VERIFICATION_
 Pre-releases ship multi-arch `vgpu_rs-<version>-<arch>-dkms.tar.gz` (`x86_64` & `aarch64`) containing the Kbuild C sources plus the prebuilt, `panic-never`-verified `vgpu_rs_rust.o_shipped` object so Proxmox VE and Ubuntu (`>= 6.13`) rebuild `vgpu_rs.ko` automatically across kernel upgrades:
 
 ```bash
-VER="0.7.0-alpha.3"
+VER="0.8.0-alpha.2"
 ARCH="$(uname -m)"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
 curl -fsSLO "https://github.com/luke/open-iov-rs/releases/download/v${VER}/SHA256SUMS"

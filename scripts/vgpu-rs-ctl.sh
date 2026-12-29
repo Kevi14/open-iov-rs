@@ -677,8 +677,8 @@ cmd_unload() {
     rmmod "${MOD_NAME}"
 
     local teardown_ok teardown_fail
-    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown CLEAN \(WPR2_HI=0x00000000' | tail -n 1 || true)"
-    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown FAILED' | tail -n 1 || true)"
+    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x) )?teardown CLEAN \(WPR2_HI=0x00000000|M3\.1 GB20B teardown CLEAN \(RISCV_CPUCTL=' | tail -n 1 || true)"
+    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x|GB20B) )?teardown FAILED' | tail -n 1 || true)"
 
     if [[ -n "${teardown_ok}" ]]; then
         info "Verified clean GSP-RM teardown:"
@@ -687,7 +687,7 @@ cmd_unload() {
         printf '  %s\n' "${teardown_fail}" >&2
         die "GSP-RM teardown FAILED; check dmesg and reset/reboot host before reloading."
     else
-        die "Module unloaded, but expected 'M3.1 teardown CLEAN (WPR2_HI=0x00000000)' was NOT found in dmesg."
+        die "Module unloaded, but expected 'M3.1 [...] teardown CLEAN' was NOT found in dmesg."
     fi
 }
 
