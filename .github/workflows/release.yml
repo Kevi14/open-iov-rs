@@ -104,7 +104,7 @@ jobs:
 
           # Verify no fault-injection or opt-in host-video C source snuck into the production DKMS tarball
           test ! -e "${PKG_DIR}/vgpu_rs_fault_hooks.c"
-          test ! -e "${PKG_DIR}/vgpu_rs_host_video.c"
+          test ! -e "${PKG_DIR}/vgpu_rs_hv_optin.c"
 
           # Verify EVERY object listed in Kbuild's production vgpu_rs-y has its matching
           # source (.c) or prebuilt object (.o_shipped) inside the DKMS bundle!

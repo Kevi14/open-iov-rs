@@ -28,6 +28,10 @@
 #[allow(clippy::wildcard_imports, unused_imports)]
 use crate::allowlist::*;
 #[allow(clippy::wildcard_imports, unused_imports)]
+use crate::arch::*;
+#[allow(clippy::wildcard_imports, unused_imports)]
+use crate::rpc_med::*;
+#[allow(clippy::wildcard_imports, unused_imports)]
 use crate::types::*;
 use vstd::prelude::*;
 
@@ -162,9 +166,10 @@ pub proof fn lemma_direct_display_never_exposes_sensitive_mmio(
         spec_hybrid_bar0_needs_4k_guard(offset),
 {
     let p = offset & !0xfffu32;
-    assert(p <= offset && offset < p + 0x1000u32) by (bit_vector)
+    assert(offset >= 0x0061_0000u32 && offset < 0x0070_0000u32) by (bit_vector)
         requires
             p == (offset & !0xfffu32),
+            p >= 0x0061_0000u32,
             p < 0x0070_0000u32;
 }
 
@@ -252,16 +257,28 @@ pub proof fn lemma_host_display_disjoint_from_guest_slice(
 {
 }
 
-/// Pure spec: host-only display RM allocation classes (`NV04_DISPLAY_COMMON`
-/// `0x0073` and Turing/Ampere/Ada/Blackwell EVO/NVD display classes `0xc570..0xcb7e`).
+/// Pure spec: exact NVIDIA OpenRM host-only display RM allocation classes:
+/// `NV04_DISPLAY_COMMON` (`0x0073`), `NVC372_DISPLAY_SW` (`0xc372`), and
+/// Turing/Ampere/Ada/Blackwell EVO/NVD display classes `0xc57x..=0xcb7x`
+/// (`lo` in `{0x70, 0x71, 0x72, 0x73, 0x7a, 0x7b, 0x7d, 0x7e}` — strictly
+/// excluding non-display `0xc574` `ReturnClient`).
 pub open spec fn spec_is_host_display_alloc_class(class_id: u32) -> bool {
-    if class_id == 0x0073u32 {
+    if class_id == 0x0073u32 || class_id == 0xc372u32 {
         true
+    } else if class_id > 0xffffu32 {
+        false
     } else {
         let hi = class_id & 0xff00u32;
         let lo = class_id & 0x00ffu32;
-        (hi >= 0xc500u32 && hi <= 0xcb00u32) && (lo >= 0x0070u32 && lo <= 0x007eu32)
-            && (class_id <= 0xffffu32)
+        (hi >= 0xc500u32 && hi <= 0xcb00u32)
+            && (lo == 0x0070u32
+                || lo == 0x0071u32
+                || lo == 0x0072u32
+                || lo == 0x0073u32
+                || lo == 0x007au32
+                || lo == 0x007bu32
+                || lo == 0x007du32
+                || lo == 0x007eu32)
     }
 }
 
@@ -270,7 +287,7 @@ pub fn is_host_display_alloc_class(class_id: u32) -> (r: bool)
     ensures
         r == spec_is_host_display_alloc_class(class_id),
 {
-    if class_id == 0x0073u32 {
+    if class_id == 0x0073u32 || class_id == 0xc372u32 {
         return true;
     }
     if class_id > 0xffffu32 {
@@ -278,24 +295,32 @@ pub fn is_host_display_alloc_class(class_id: u32) -> (r: bool)
     }
     let hi = class_id & 0xff00u32;
     let lo = class_id & 0x00ffu32;
-    (hi >= 0xc500u32 && hi <= 0xcb00u32) && (lo >= 0x0070u32 && lo <= 0x007eu32)
+    (hi >= 0xc500u32 && hi <= 0xcb00u32)
+        && (lo == 0x0070u32
+            || lo == 0x0071u32
+            || lo == 0x0072u32
+            || lo == 0x0073u32
+            || lo == 0x007au32
+            || lo == 0x007bu32
+            || lo == 0x007du32
+            || lo == 0x007eu32)
 }
 
-/// Theorem: Every host-only display allocation class is strictly DENIED to guest VMs.
-pub proof fn lemma_host_display_classes_denied_to_guests(class_id: u32)
+/// Theorem: Every host-only display allocation class is strictly DENIED to guest VMs
+/// both in the static allowlist (`allowlist::spec_classify_alloc_class`) AND on the
+/// live guest RPC mediation path (`arch::spec_profile_alloc_kind` across all profiles).
+pub proof fn lemma_host_display_classes_denied_to_guests(
+    profile: SupportedProfile,
+    class_id: u32,
+)
     requires
         spec_is_host_display_alloc_class(class_id),
     ensures
-        spec_classify_alloc_class(class_id) == Action::Deny,
+        crate::allowlist::spec_classify_alloc_class(class_id) == Action::Deny,
+        crate::rpc_med::spec_classify_alloc_class(class_id) == AllocClassKind::DisplaylessReject,
+        spec_profile_alloc_kind(Some(profile), class_id)
+            == Some(AllocClassKind::DisplaylessReject),
 {
-    assert(
-        class_id == 0x0073u32
-            || ((class_id & 0xff00u32) >= 0xc500u32
-                && (class_id & 0xff00u32) <= 0xcb00u32
-                && (class_id & 0x00ffu32) >= 0x0070u32
-                && (class_id & 0x00ffu32) <= 0x007eu32
-                && class_id <= 0xffffu32)
-    );
     assert(
         class_id != 0x0080u32
             && class_id != 0x2080u32
@@ -320,19 +345,40 @@ pub proof fn lemma_host_display_classes_denied_to_guests(class_id: u32)
             && class_id != 0x007eu32
             && class_id != 0x0078u32
             && class_id != 0x00deu32
+            && class_id != 0xc997u32
+            && class_id != 0xc9c0u32
+            && class_id != 0xc9b0u32
+            && class_id != 0xc9b7u32
+            && class_id != 0xc96fu32
+            && class_id != 0xca6fu32
+            && class_id != 0xc9b5u32
+            && class_id != 0xcab5u32
+            && class_id != 0xcd97u32
+            && class_id != 0xce97u32
+            && class_id != 0xcdc0u32
+            && class_id != 0xcec0u32
+            && class_id != 0xcdb0u32
+            && class_id != 0xcfb0u32
+            && class_id != 0xcfb7u32
     ) by (bit_vector)
         requires
             class_id == 0x0073u32
-                || ((class_id & 0xff00u32) >= 0xc500u32
+                || class_id == 0xc372u32
+                || (class_id <= 0xffffu32
+                    && (class_id & 0xff00u32) >= 0xc500u32
                     && (class_id & 0xff00u32) <= 0xcb00u32
-                    && (class_id & 0x00ffu32) >= 0x0070u32
-                    && (class_id & 0x00ffu32) <= 0x007eu32
-                    && class_id <= 0xffffu32);
+                    && ((class_id & 0x00ffu32) == 0x0070u32
+                        || (class_id & 0x00ffu32) == 0x0071u32
+                        || (class_id & 0x00ffu32) == 0x0072u32
+                        || (class_id & 0x00ffu32) == 0x0073u32
+                        || (class_id & 0x00ffu32) == 0x007au32
+                        || (class_id & 0x00ffu32) == 0x007bu32
+                        || (class_id & 0x00ffu32) == 0x007du32
+                        || (class_id & 0x00ffu32) == 0x007eu32));
 }
 
-/// Pure spec: host-only display RM control commands (`NV0073_CTRL_*` `0x0073_xxxx`,
-/// `NVC570..CB7E_CTRL_*`, and `NV2080_CTRL_CMD_DISP_*` `0x2080_01xx` excluded —
-/// strictly `0x0073_xxxx` and EVO/NVD display class controls `0xc570..0xcb7e` prefixes).
+/// Pure spec: host-only display RM control commands (`NV0073_CTRL_*`,
+/// `NVC372_CTRL_*`, and EVO/NVD display class prefix controls).
 pub open spec fn spec_is_host_display_ctrl(cmd: u32) -> bool {
     let cls = cmd >> 16;
     spec_is_host_display_alloc_class(cls)
@@ -346,23 +392,32 @@ pub fn is_host_display_ctrl(cmd: u32) -> (r: bool)
     is_host_display_alloc_class(cmd >> 16)
 }
 
-/// Theorem: No host-only display control command overlaps `NV2080` board-wide
-/// clock (`0x2080_10xx`), fan/thermal (`0x2080_05xx`), or power (`0x2080_20xx`) controls.
+/// Theorem: Every host-only display control command is rejected locally on the live
+/// guest RPC path (`CtrlLocalAction::DisplaylessNotSupported`) and never overlaps
+/// `NV2080` board-wide clock/fan/power controls.
 pub proof fn lemma_host_display_ctrls_never_nv2080(cmd: u32)
     requires
         spec_is_host_display_ctrl(cmd),
     ensures
         (cmd >> 16) != 0x2080u32,
+        spec_classify_ctrl_local(cmd) == CtrlLocalAction::DisplaylessNotSupported,
 {
     let cls = cmd >> 16;
     assert(cls != 0x2080u32) by (bit_vector)
         requires
             cls == 0x0073u32
-                || ((cls & 0xff00u32) >= 0xc500u32
+                || cls == 0xc372u32
+                || (cls <= 0xffffu32
+                    && (cls & 0xff00u32) >= 0xc500u32
                     && (cls & 0xff00u32) <= 0xcb00u32
-                    && (cls & 0x00ffu32) >= 0x0070u32
-                    && (cls & 0x00ffu32) <= 0x007eu32
-                    && cls <= 0xffffu32);
+                    && ((cls & 0x00ffu32) == 0x0070u32
+                        || (cls & 0x00ffu32) == 0x0071u32
+                        || (cls & 0x00ffu32) == 0x0072u32
+                        || (cls & 0x00ffu32) == 0x0073u32
+                        || (cls & 0x00ffu32) == 0x007au32
+                        || (cls & 0x00ffu32) == 0x007bu32
+                        || (cls & 0x00ffu32) == 0x007du32
+                        || (cls & 0x00ffu32) == 0x007eu32));
 }
 
 /// Theorem: `HOST_VIDEO_VM_ID` is non-zero and disjoint from every guest VM ID `1..=255`.

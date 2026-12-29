@@ -30,6 +30,9 @@ use crate::ce_precopy::is_ce_class;
 use crate::gmmu_ga102::overlaps_any_inst;
 #[cfg(verus_keep_ghost)]
 use crate::gmmu_ga102::spec_overlaps_any_inst;
+use crate::host_video::{is_host_display_alloc_class, is_host_display_ctrl};
+#[cfg(verus_keep_ghost)]
+use crate::host_video::{spec_is_host_display_alloc_class, spec_is_host_display_ctrl};
 #[cfg(verus_keep_ghost)]
 use crate::range::in_range;
 use crate::range::range_ok;
@@ -64,11 +67,40 @@ pub enum CtrlLocalAction {
     Forward,
 }
 
+/// Spec: local disposition of a guest `GSP_RM_CONTROL` command before forwarding.
+/// Rejects host-only display controls (`spec_is_host_display_ctrl`) locally with
+/// `DisplaylessNotSupported` so guests cannot invoke display RM controls on GSP-RM.
+pub open spec fn spec_classify_ctrl_local(cmd: u32) -> CtrlLocalAction {
+    if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 || spec_is_host_display_ctrl(cmd) {
+        CtrlLocalAction::DisplaylessNotSupported
+    } else if cmd == 0x2080_0a9bu32
+        || cmd == 0x2080_0a9du32
+        || cmd == 0x2080_0a1du32
+        || cmd == 0x2080_0a9cu32
+        || cmd == 0x2080_0a9eu32
+        || cmd == 0x2080_0a1eu32
+        || cmd == 0x2080_1360u32
+    {
+        CtrlLocalAction::EmulateUvmOk
+    } else if cmd == 0x2080_0a24u32 {
+        CtrlLocalAction::EmulateNvlinkNotSupported
+    } else if cmd == 0x2080_d031u32
+        || cmd == 0x2080_a801u32
+        || cmd == 0x2080_c531u32
+        || cmd == 0x2080_e61eu32
+    {
+        CtrlLocalAction::BoardSettingNotSupported
+    } else {
+        CtrlLocalAction::Forward
+    }
+}
+
 /// Classify whether a `GSP_RM_CONTROL` command is handled locally before
 /// forwarding to GSP-RM.
 pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
     ensures
-        (cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32)
+        r == spec_classify_ctrl_local(cmd),
+        (cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 || spec_is_host_display_ctrl(cmd))
             <==> matches!(r, CtrlLocalAction::DisplaylessNotSupported),
         (cmd == 0x2080_0a9bu32
             || cmd == 0x2080_0a9du32
@@ -86,7 +118,32 @@ pub fn classify_ctrl_local(cmd: u32) -> (r: CtrlLocalAction)
             || cmd == 0x2080_e61eu32)
             <==> matches!(r, CtrlLocalAction::BoardSettingNotSupported),
 {
-    if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 {
+    proof {
+        assert((cmd >> 16) == 0x2080u32 ==> !spec_is_host_display_ctrl(cmd)) by {
+            let cls = cmd >> 16;
+            assert(cls == 0x2080u32 ==> (
+                cls != 0x0073u32
+                    && cls != 0xc372u32
+                    && !((cls & 0xff00u32) >= 0xc500u32 && (cls & 0xff00u32) <= 0xcb00u32)
+            )) by (bit_vector);
+        };
+        assert(
+            (cmd == 0x2080_0a9bu32
+                || cmd == 0x2080_0a9du32
+                || cmd == 0x2080_0a1du32
+                || cmd == 0x2080_0a9cu32
+                || cmd == 0x2080_0a9eu32
+                || cmd == 0x2080_0a1eu32
+                || cmd == 0x2080_1360u32
+                || cmd == 0x2080_0a24u32
+                || cmd == 0x2080_d031u32
+                || cmd == 0x2080_a801u32
+                || cmd == 0x2080_c531u32
+                || cmd == 0x2080_e61eu32)
+                ==> (cmd >> 16) == 0x2080u32
+        ) by (bit_vector);
+    }
+    if cmd == 0x2080_0a4bu32 || cmd == 0x2080_0a01u32 || is_host_display_ctrl(cmd) {
         CtrlLocalAction::DisplaylessNotSupported
     } else if cmd == 0x2080_0a9bu32
         || cmd == 0x2080_0a9du32
@@ -131,9 +188,10 @@ pub enum AllocClassKind {
     Other,
 }
 
-/// Exact spec for GA102 `GSP_RM_ALLOC` mediation routing (`b8e7397` baseline).
+/// Exact spec for GA102 `GSP_RM_ALLOC` mediation routing (`b8e7397` baseline +
+/// universal guest rejection of host-only display classes `0x0073`/`0xc372`/`0xc57x..0xcb7x`).
 pub open spec fn spec_classify_alloc_class(hcls: u32) -> AllocClassKind {
-    if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
+    if spec_is_host_display_alloc_class(hcls) {
         AllocClassKind::DisplaylessReject
     } else if hcls == 0x0000u32 {
         AllocClassKind::Root
@@ -171,7 +229,7 @@ pub open spec fn spec_classify_alloc_class(hcls: u32) -> AllocClassKind {
 pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
     ensures
         r == spec_classify_alloc_class(hcls),
-        (hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32)
+        spec_is_host_display_alloc_class(hcls)
             <==> matches!(r, AllocClassKind::DisplaylessReject),
         (hcls == 0x0000u32) <==> matches!(r, AllocClassKind::Root),
         (hcls == 0xc56fu32 || hcls == 0xc46fu32 || hcls == 0xc36fu32)
@@ -184,10 +242,31 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
             <==> matches!(r, AllocClassKind::Event),
 {
     proof {
-        assert((0xc670u32 & 0xffu32) != 0x6fu32
-            && (0xc67du32 & 0xffu32) != 0x6fu32
-            && (0xc372u32 & 0xffu32) != 0x6fu32
-            && (0x0000u32 & 0xffu32) != 0x6fu32
+        assert(
+            (hcls == 0x0073u32
+                || hcls == 0xc372u32
+                || (hcls <= 0xffffu32
+                    && (hcls & 0xff00u32) >= 0xc500u32
+                    && (hcls & 0xff00u32) <= 0xcb00u32
+                    && ((hcls & 0x00ffu32) == 0x0070u32
+                        || (hcls & 0x00ffu32) == 0x0071u32
+                        || (hcls & 0x00ffu32) == 0x0072u32
+                        || (hcls & 0x00ffu32) == 0x0073u32
+                        || (hcls & 0x00ffu32) == 0x007au32
+                        || (hcls & 0x00ffu32) == 0x007bu32
+                        || (hcls & 0x00ffu32) == 0x007du32
+                        || (hcls & 0x00ffu32) == 0x007eu32)))
+                ==> ((hcls & 0xffu32) != 0x6fu32
+                    && hcls != 0x0000u32
+                    && hcls != 0x0080u32
+                    && hcls != 0xa06cu32
+                    && hcls != 0x0005u32
+                    && hcls != 0x0078u32
+                    && hcls != 0x0079u32
+                    && hcls != 0x007eu32
+                    && hcls != 0x83deu32)
+        ) by (bit_vector);
+        assert((0x0000u32 & 0xffu32) != 0x6fu32
             && (0x0080u32 & 0xffu32) != 0x6fu32
             && (0xa06cu32 & 0xffu32) != 0x6fu32
             && (0x0005u32 & 0xffu32) != 0x6fu32
@@ -196,7 +275,7 @@ pub fn classify_alloc_class(hcls: u32) -> (r: AllocClassKind)
             && (0x007eu32 & 0xffu32) != 0x6fu32
             && (0x83deu32 & 0xffu32) != 0x6fu32) by (bit_vector);
     }
-    if hcls == 0xc670u32 || hcls == 0xc67du32 || hcls == 0xc372u32 {
+    if is_host_display_alloc_class(hcls) {
         AllocClassKind::DisplaylessReject
     } else if hcls == 0x0000u32 {
         AllocClassKind::Root

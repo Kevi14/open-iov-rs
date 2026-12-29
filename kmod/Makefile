@@ -96,9 +96,6 @@ SYMS := \
 	vgpu_mdev_handle_rpc_v2 vgpu_rpc_guest_work_token_v1 \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
-	vgpu_host_video_classify_bar0_page_v1 vgpu_host_video_needs_4k_guard_v1 \
-	vgpu_host_video_validate_vram_v1 vgpu_host_video_relocate_fb_v1 \
-	vgpu_host_video_allow_disp_rpc_v1 \
 	vgpu_fw_parse_elf_profile vgpu_fw_parse_fmc_elf \
 	vgpu_gb202_encode_wpr_meta vgpu_gb202_encode_fmc_boot_params \
 	vgpu_wpr_encode_libos_args_v3 \
@@ -262,15 +259,15 @@ rust-obj-check-negatives:
 MDEV_OBJS := mdev_compat.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o
 
 modules: rust-obj
-	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_host_video.o vgpu_rs.o vgpu_rs.ko
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs.o vgpu_rs.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 fault-test-modules: rust-obj
-	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_host_video.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_FAULT_TEST=1 modules
 
 host-video-modules: rust-obj
-	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_host_video.o vgpu_rs_host_video.ko
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs_host_video.o vgpu_rs_host_video.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_HOST_VIDEO=1 modules
 
 elf-audit:
@@ -330,6 +327,8 @@ elf-audit:
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd vgpu_rs_fault_test.ko
+	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd \
+		vgpu_rs_fault_test.ko vgpu_rs_fault_test.o vgpu_rs_fault_test.mod* \
+		vgpu_rs_host_video.ko vgpu_rs_host_video.o vgpu_rs_host_video.mod* vgpu_rs_hv_optin.o
 
-.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules elf-audit clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules host-video-modules elf-audit clean

@@ -1,22 +1,18 @@
 // SPDX-License-Identifier: Dual MIT/GPL
 /*
- * vgpu_rs_host_video.c - Opt-in Host Video Output (Option D) Phase 1 foundation.
+ * vgpu_rs_hv_optin.c - Opt-in Host Video Output (Option D) Phase 1 foundation.
  *
  * Compiled ONLY when `VGPU_HOST_VIDEO=1` (`vgpu_rs_host_video.ko`).
  * Even when compiled in, host video stays completely inert unless the operator
  * explicitly loads the module with `host_video=1` (runtime opt-in).
  *
  * Phase 1 implements:
+ *   - Early preflight before GSP boot (`vgpu_hv_optin_preflight`)
  *   - Dual-gated compile-time + load-time opt-in (`host_video=0` default)
  *   - Verus-validated `host_vram_mb` sizing (`vgpu_host_video_validate_vram_v1`)
  *   - Dedicated, disjoint Verus `FbHeap` host display slice reservation using
- *     `VGPU_HV_VM_ID` (0xffff0001), scrubbed and cleanly released on unload
- *
- * Phase 2/3 will attach the virtual PCI root bridge (`8000:00:00.0`),
- * Verus-classified hybrid BAR0 (`vgpu_host_video_classify_bar0_page_v1` +
- * `vgpu_host_video_needs_4k_guard_v1`), hardirq MSI domain, and bounds-checked
- * display RPC forwarding (`vgpu_host_video_relocate_fb_v1` +
- * `vgpu_host_video_allow_disp_rpc_v1`) onto this reserved host slice.
+ *     `VGPU_HV_VM_ID` (0xffff0001) BEFORE `mdev_register_parent()`, scrubbed
+ *     and released AFTER `vgpu_rs_mdev_exit()` in strict LIFO order.
  */
 
 #include <linux/kernel.h>
@@ -39,6 +35,29 @@ struct vgpu_hv_state {
 	struct vgpu_slice_handle slice;
 	u64 vram_bytes;
 };
+
+int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp)
+{
+	u64 req_bytes;
+
+	if (!host_video)
+		return 0;
+	if (!boot_gsp) {
+		pr_err("vgpu_rs: host_video=1 requires boot_gsp=1\n");
+		return -EINVAL;
+	}
+	if (!d || d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB) {
+		pr_err("vgpu_rs: host_video=1 is not supported on 0FB unified-memory profiles\n");
+		return -EOPNOTSUPP;
+	}
+	req_bytes = (u64)host_vram_mb << 20;
+	if (!vgpu_host_video_validate_vram_v1(req_bytes, 1ULL << 37)) {
+		pr_err("vgpu_rs: invalid host_vram_mb=%u (must be 2 MiB-aligned, >= 64 MiB)\n",
+		       host_vram_mb);
+		return -EINVAL;
+	}
+	return 0;
+}
 
 int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 {
@@ -88,6 +107,13 @@ int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 		hv->slice.base, hv->slice.base + hv->slice.size,
 		hv->vram_bytes >> 20, VGPU_HV_VM_ID);
 	return 0;
+}
+
+u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d)
+{
+	if (!d || !d->hv || !d->hv->slice_live)
+		return 0ULL;
+	return d->hv->vram_bytes;
 }
 
 void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)

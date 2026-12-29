@@ -176,22 +176,57 @@ fn host_video_slice_fbheap_disjoint_and_surface_relocation() {
 
 #[test]
 fn host_display_classes_and_controls_disjoint_from_guests() {
+    use vgpu_core::arch::{SupportedProfile, profile_classify_alloc_kind};
+    use vgpu_core::rpc_med::{
+        AllocClassKind, CtrlLocalAction, classify_alloc_class as classify_med_alloc,
+        classify_ctrl_local,
+    };
+
     let disp_classes = [
-        0x0073u32, 0xc570, 0xc57d, 0xc57e, 0xc670, 0xc67d, 0xc770, 0xc870, 0xc970, 0xca70, 0xcb70,
-        0xcb7e,
+        0x0073u32, 0xc372, 0xc570, 0xc57d, 0xc57e, 0xc670, 0xc67d, 0xc770, 0xc870, 0xc970, 0xca70,
+        0xcb70, 0xcb7e,
+    ];
+    let profiles = [
+        SupportedProfile::Tu102Rtx2080Ti,
+        SupportedProfile::Ga102Rtx3090,
+        SupportedProfile::Ad102Rtx4090,
+        SupportedProfile::Gb202Rtx5090,
+        SupportedProfile::Gb10DgxSpark,
     ];
     for c in disp_classes {
         assert!(is_host_display_alloc_class(c), "class {c:#x} allowed for host display");
         assert_eq!(
             classify_alloc_class(c),
             Action::Deny,
-            "display class {c:#x} must stay denied to guests"
+            "display class {c:#x} must stay denied in static allowlist"
         );
-        assert!(is_host_display_ctrl((c << 16) | 0x0101));
+        assert_eq!(
+            classify_med_alloc(c),
+            AllocClassKind::DisplaylessReject,
+            "display class {c:#x} must be DisplaylessReject on live guest RPC path"
+        );
+        for p in profiles {
+            assert_eq!(
+                profile_classify_alloc_kind(Some(p), c),
+                Some(AllocClassKind::DisplaylessReject),
+                "display class {c:#x} must be DisplaylessReject for profile {p:?}"
+            );
+        }
+        let cmd = (c << 16) | 0x0101;
+        assert!(is_host_display_ctrl(cmd));
+        assert_eq!(
+            classify_ctrl_local(cmd),
+            CtrlLocalAction::DisplaylessNotSupported,
+            "display ctrl {cmd:#x} must be rejected locally on live guest RPC path"
+        );
     }
 
+    // 0xc574 (ReturnClient) is NOT a display class and MUST stay ReturnClient!
+    assert!(!is_host_display_alloc_class(0xc574));
+    assert_eq!(classify_med_alloc(0xc574), AllocClassKind::ReturnClient);
+
     // Non-display / board-wide power/clock/compute classes MUST be rejected
-    for bad_cls in [0x0000u32, 0x0080, 0x2080, 0xc56f, 0xc7c0, 0xc7b5, 0xcbcb, 0x1_0073] {
+    for bad_cls in [0x0000u32, 0x0080, 0x2080, 0xc56f, 0xc574, 0xc7c0, 0xc7b5, 0xcbcb, 0x1_0073] {
         assert!(!is_host_display_alloc_class(bad_cls));
     }
     for bad_ctrl in [0x2080_1001u32, 0x2080_0501, 0x2080_2001, 0x0080_0292, 0xc56f_0101] {

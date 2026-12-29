@@ -1913,9 +1913,17 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	    d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
 	    d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
-		rc = vgpu_rs_mdev_init(d);
+		/* Reserve opt-in Host Video FbHeap slice BEFORE publishing mdev_parent
+		 * in sysfs so concurrent mdev probes cannot race host VRAM reservation
+		 * and max_instances reflects remaining guest VRAM accurately. */
+		rc = vgpu_hv_optin_init(d);
 		if (rc)
 			return rc;
+		rc = vgpu_rs_mdev_init(d);
+		if (rc) {
+			vgpu_hv_optin_exit(d);
+			return rc;
+		}
 	} else {
 		pr_info("vgpu_rs: host GSP-RM + Verus FbHeap READY on %s (unsupported mdev profile=%u)\n",
 			pci_name(d->pdev), d->chip.profile_id);
@@ -3318,6 +3326,10 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 			pci_name(d->pdev), sc15, (sc15 >> 29) & 0x7u);
 	}
 
+	rc = vgpu_hv_optin_preflight(d, boot_gsp);
+	if (rc)
+		return rc;
+
 	/* Load firmware through an ephemeral module-owned virtual device rather
 	 * than `&d->pdev->dev` so Linux's firmware loader (`fw_add_devm_name`)
 	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
@@ -3413,8 +3425,8 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 {
 	if (!d)
 		return;
-	vgpu_hv_optin_exit(d);
 	vgpu_rs_mdev_exit(d);
+	vgpu_hv_optin_exit(d);
 	run_teardown_if_needed(d);
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
 	 * stop confirms hardware is halted; retain quarantined DMA if either failed
@@ -3542,13 +3554,6 @@ static int __init vgpu_rs_init(void)
 	d->devres_grp = devres_open_group(&d->pdev->dev, NULL, GFP_KERNEL);
 
 	rc = probe_target_gpu(d);
-	if (rc) {
-		cleanup_dev(d);
-		vgpu_rs_mdev_compat_exit();
-		return rc;
-	}
-
-	rc = vgpu_hv_optin_init(d);
 	if (rc) {
 		cleanup_dev(d);
 		vgpu_rs_mdev_compat_exit();

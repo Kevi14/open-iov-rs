@@ -11,16 +11,27 @@
 #ifndef VGPU_RS_HOST_VIDEO_H
 #define VGPU_RS_HOST_VIDEO_H
 
+#include <linux/types.h>
+
 struct vgpu_rs_dev;
 
 #ifdef VGPU_HOST_VIDEO
 
 struct vgpu_hv_state;
 
+int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp);
 int vgpu_hv_optin_init(struct vgpu_rs_dev *d);
 void vgpu_hv_optin_exit(struct vgpu_rs_dev *d);
+u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d);
 
 #else /* Default Option A production build: ZERO host-video code or symbols */
+
+static inline int vgpu_hv_optin_preflight(const struct vgpu_rs_dev *d, bool boot_gsp)
+{
+	(void)d;
+	(void)boot_gsp;
+	return 0;
+}
 
 static inline int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 {
@@ -31,6 +42,12 @@ static inline int vgpu_hv_optin_init(struct vgpu_rs_dev *d)
 static inline void vgpu_hv_optin_exit(struct vgpu_rs_dev *d)
 {
 	(void)d;
+}
+
+static inline u64 vgpu_hv_optin_reserved_bytes(const struct vgpu_rs_dev *d)
+{
+	(void)d;
+	return 0ULL;
 }
 
 #endif /* VGPU_HOST_VIDEO */
