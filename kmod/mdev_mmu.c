@@ -1646,6 +1646,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					atomic_set(&m->pt_vram_dirty, 1);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
+				if (out_inst_updated)
+					*out_inst_updated = true;
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install) {
