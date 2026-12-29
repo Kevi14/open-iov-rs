@@ -29,10 +29,12 @@ jobs:
       - name: Validate shell scripts syntax
         run: bash -n scripts/*.sh
 
-      - name: Run shell and Python script self-tests
+      - name: Run shell, Python, and DKMS packaging self-tests
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rpm
           bash scripts/test-probe.sh
           bash scripts/test-live-compute-bench.sh
+          bash scripts/test-dkms-packaging.sh
           python3 -m py_compile scripts/extract_gb20b_bundle.py
 
   rust-obj-check:
