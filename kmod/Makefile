@@ -42,6 +42,7 @@ SYMS := \
 	vgpu_guest_bar0_storage_size \
 	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
 	vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_set_ucode_fuses \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
 	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
 	vgpu_guest_bar0_raise_nonstall \
@@ -127,6 +128,7 @@ TCB_SYMS := \
 	vgpu_guest_bar0_storage_size \
 	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
 	vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_set_ucode_fuses \
 	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
 	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
 	vgpu_guest_bar0_raise_nonstall vgpu_guest_bar0_window \

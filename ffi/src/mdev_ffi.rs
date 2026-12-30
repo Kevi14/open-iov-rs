@@ -158,6 +158,40 @@ unsafe fn bar0_ref<'a>(p: *const VgpuGuestBar0) -> Result<&'a VgpuGuestBar0, i32
     Ok(s)
 }
 
+/// Mirror the host card's real GSP/SEC2 ucode version fuses (16 each) into the
+/// guest BAR0 model. Values that read as PRI errors are rejected.
+///
+/// # Safety
+/// `g` must be an initialized [`VgpuGuestBar0`]; `gsp` and `sec2` must each point
+/// to 16 readable `u32`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_bar0_set_ucode_fuses(
+    g: *mut VgpuGuestBar0,
+    gsp: *const u32,
+    sec2: *const u32,
+) -> i32 {
+    if gsp.is_null() || sec2.is_null() || !gsp.is_aligned() || !sec2.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: caller guarantees `g` is a valid initialized model pointer.
+    let s = match unsafe { bar0_mut(g) } {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: checked non-null/aligned; caller guarantees 16 u32s.
+    let gsp = unsafe { ptr::read(gsp.cast::<[u32; 16]>()) };
+    #[allow(unsafe_code)]
+    // SAFETY: as above.
+    let sec2 = unsafe { ptr::read(sec2.cast::<[u32; 16]>()) };
+    if gsp.iter().chain(sec2.iter()).any(|&v| (v & 0xffff_0000) == 0xbadf_0000) {
+        return VGPU_ERR_INVAL;
+    }
+    s.model.set_ucode_fuses(gsp, sec2);
+    VGPU_OK
+}
+
 /// Returns required byte size for [`VgpuGuestBar0`].
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_guest_bar0_storage_size() -> usize {

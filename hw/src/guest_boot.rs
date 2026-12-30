@@ -334,6 +334,9 @@ pub struct GuestBar0Model {
     gsp_riscv_irqmask: u32,
     gsp_riscv_irqdest: u32,
     gsp_riscv_bcr_ctrl: u32,
+    /// Guest-visible GSP/SEC2 ucode version fuses (`0x8241c0`/`0x824140`, 16 each).
+    gsp_ucode_fuse: [u32; 16],
+    sec2_ucode_fuse: [u32; 16],
     gsp_queue_head0: u32,
     gsp_queue_tail0: u32,
 
@@ -433,6 +436,8 @@ impl GuestBar0Model {
             gsp_riscv_irqmask: 0,
             gsp_riscv_irqdest: 0,
             gsp_riscv_bcr_ctrl: GA10X_RISCV_BCR_VALID,
+            gsp_ucode_fuse: [GA102_GSP_UCODE_FUSE; 16],
+            sec2_ucode_fuse: [GA102_SEC2_UCODE_FUSE; 16],
             gsp_queue_head0: 0,
             gsp_queue_tail0: 0,
 
@@ -476,7 +481,16 @@ impl GuestBar0Model {
     /// Cold-resets the guest BAR0 model (e.g. on `VFIO_DEVICE_RESET` or close),
     /// preserving the guest-visible identity profile selected at construction.
     pub fn reset(&mut self) {
+        let (gsp, sec2) = (self.gsp_ucode_fuse, self.sec2_ucode_fuse);
         *self = Self::new_with_identity(self.fb_bytes, self.guest_id);
+        self.set_ucode_fuses(gsp, sec2);
+    }
+
+    /// Show the guest the host card's real GSP/SEC2 ucode version fuses, so the guest RM picks
+    /// the FWSEC signature that exists in the card's own VBIOS.
+    pub fn set_ucode_fuses(&mut self, gsp: [u32; 16], sec2: [u32; 16]) {
+        self.gsp_ucode_fuse = gsp;
+        self.sec2_ucode_fuse = sec2;
     }
 
     #[must_use]
@@ -1008,10 +1022,12 @@ impl GuestBar0Model {
             return None;
         }
         if (REG_GSP_UCODE_FUSE_BASE..REG_GSP_UCODE_FUSE_END).contains(&off) {
-            return Some(GA102_GSP_UCODE_FUSE);
+            let idx = usize::try_from(off.saturating_sub(REG_GSP_UCODE_FUSE_BASE) >> 2).ok()?;
+            return self.gsp_ucode_fuse.get(idx).copied();
         }
         if (REG_SEC2_UCODE_FUSE_BASE..REG_SEC2_UCODE_FUSE_END).contains(&off) {
-            return Some(GA102_SEC2_UCODE_FUSE);
+            let idx = usize::try_from(off.saturating_sub(REG_SEC2_UCODE_FUSE_BASE) >> 2).ok()?;
+            return self.sec2_ucode_fuse.get(idx).copied();
         }
         if let Some(idx) = reg_index(off, REG_CPU_INTR_LEAF_BASE, NUM_INTR_LEAVES) {
             return self.intr_leaf.get(idx).copied();
@@ -1219,6 +1235,19 @@ mod tests {
         fn wall_time_ns(&self) -> u64 {
             self.0.saturating_mul(1_000)
         }
+    }
+
+    #[test]
+    fn ucode_fuses_follow_the_host_card_and_survive_reset() {
+        let mut m = GuestBar0Model::new_ad102(4u64 << 30);
+        assert_eq!(m.mmio_read32(REG_GSP_UCODE_FUSE_BASE, 0), GA102_GSP_UCODE_FUSE);
+        let mut gsp = [0u32; 16];
+        gsp[9] = 1; // AD107: FWSEC ucode id 9, version 1
+        m.set_ucode_fuses(gsp, [1; 16]);
+        m.reset();
+        assert_eq!(m.mmio_read32(REG_GSP_UCODE_FUSE_BASE + 4 * 9, 0), 1);
+        assert_eq!(m.mmio_read32(REG_GSP_UCODE_FUSE_BASE, 0), 0);
+        assert_eq!(m.mmio_read32(REG_SEC2_UCODE_FUSE_BASE, 0), 1);
     }
 
     #[test]

@@ -3808,6 +3808,22 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	rc = vgpu_guest_bar0_init_chip_v1(m->bar0_model, m->slice.size, &d->chip);
 	if (rc != VGPU_OK)
 		goto err_slice;
+	if (d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090) {
+		/* AD10x cards differ in their ucode version fuses, and the guest RM looks for a
+		 * FWSEC signature of exactly that version in the card's VBIOS. */
+		u32 gsp[16], sec2[16];
+		u32 i;
+
+		for (i = 0; i < ARRAY_SIZE(gsp); i++) {
+			gsp[i] = vgpu_rs_phys_read32(d, d->chip.reg_gsp_ucode_fuse0 + 4u * i);
+			sec2[i] = vgpu_rs_phys_read32(d, d->chip.reg_sec2_ucode_fuse0 + 4u * i);
+		}
+		rc = vgpu_guest_bar0_set_ucode_fuses(m->bar0_model, gsp, sec2);
+		if (rc != VGPU_OK) {
+			pr_err("vgpu_rs[vm%u]: host ucode fuses not readable\n", m->vm_id);
+			goto err_slice;
+		}
+	}
 
 	mdev_init_pci_cfg(m);
 	dev_set_drvdata(&mdev->dev, m);
